@@ -500,10 +500,7 @@ func isHiddenPath(rel string) bool {
 	if showHidden || rel == "" || rel == "." {
 		return false
 	}
-	base := resolvedRoot
-	if base == "" {
-		base = root
-	}
+	base := canonicalServedRoot()
 	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
 		if part == "" || part == "." {
 			continue
@@ -703,10 +700,7 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	results := []SearchResult{}
-	walkRoot := resolvedRoot
-	if walkRoot == "" {
-		walkRoot = root
-	}
+	walkRoot := canonicalServedRoot()
 	_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if r.Context().Err() != nil {
 			return filepath.SkipAll

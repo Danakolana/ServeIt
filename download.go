@@ -353,11 +353,10 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 				return err
 			}
 			name := filepath.ToSlash(filepath.Join(prefix, suffix))
-			linkRel, err := filepath.Rel(resolvedRoot, path)
-			if err != nil {
-				return err
-			}
-			linkRel = filepath.ToSlash(linkRel)
+			// Use the canonical target path for rechecks. The walked path can
+			// retain a symlinked root spelling on macOS, while EvalSymlinks
+			// returns its /private/... spelling.
+			linkRel := filepath.ToSlash(child)
 			if allow != nil && (!allow(name) || !allow(filepath.ToSlash(child))) {
 				if d.IsDir() {
 					return filepath.SkipDir
@@ -439,7 +438,7 @@ func recheckEntry(rel, resolved string, allow func(string) bool) (string, error)
 	if isShareStatePath(rel) || isHiddenPath(rel) {
 		return "", errors.New("a selected path is no longer available")
 	}
-	abs := filepath.Join(resolvedRoot, filepath.FromSlash(rel))
+	abs := filepath.Join(canonicalServedRoot(), filepath.FromSlash(rel))
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return "", err
@@ -468,7 +467,7 @@ func openCheckedFile(rel, resolved string, allow func(string) bool) (*os.File, o
 	if child == "" {
 		return nil, nil, errors.New("a selected path is no longer available")
 	}
-	abs := filepath.Join(resolvedRoot, filepath.FromSlash(child))
+	abs := filepath.Join(canonicalServedRoot(), filepath.FromSlash(child))
 	info, err := os.Lstat(abs)
 	if err != nil {
 		return nil, nil, err
@@ -476,7 +475,7 @@ func openCheckedFile(rel, resolved string, allow func(string) bool) (*os.File, o
 	if !info.Mode().IsRegular() {
 		return nil, nil, errNotRegular
 	}
-	rootHandle, err := os.OpenRoot(resolvedRoot)
+	rootHandle, err := os.OpenRoot(canonicalServedRoot())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -511,7 +510,7 @@ func openCheckedFile(rel, resolved string, allow func(string) bool) (*os.File, o
 }
 
 func relInsideRoot(real string) (string, error) {
-	within, err := filepath.Rel(resolvedRoot, real)
+	within, err := filepath.Rel(canonicalServedRoot(), real)
 	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) || filepath.IsAbs(within) {
 		return "", errors.New("a selected path escapes the served directory")
 	}

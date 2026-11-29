@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -59,6 +58,27 @@ func TestZipRechecksSymlinkSwapAndGrownFiles(t *testing.T) {
 	recorder = httptest.NewRecorder()
 	if _, err := streamStoredZip(recorder, entries, nil); !errors.Is(err, errEntryChanged) {
 		t.Fatalf("grown file err=%v", err)
+	}
+}
+
+func TestRawRootAliasUsesCanonicalContainment(t *testing.T) {
+	physical := t.TempDir()
+	alias := physical + "-alias"
+	if err := os.Symlink(physical, alias); err != nil {
+		t.Skip("symlink not permitted: " + err.Error())
+	}
+	previousRoot, previousResolved := root, resolvedRoot
+	root, resolvedRoot = alias, alias
+	t.Cleanup(func() { root, resolvedRoot = previousRoot, previousResolved })
+	if err := os.WriteFile(filepath.Join(physical, "visible.txt"), []byte("visible"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secureResolve("visible.txt"); err != nil {
+		t.Fatalf("secureResolve rejected a symlinked root alias: %v", err)
+	}
+	entries, _, err := collectZipEntries([]string{"visible.txt"}, nil)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("collect through root alias: %v %#v", err, entries)
 	}
 }
 
@@ -146,7 +166,7 @@ func TestSpecialFilesAreRejectedWithoutBlocking(t *testing.T) {
 	dir := t.TempDir()
 	restoreRoot(t, dir)
 	fifo := filepath.Join(dir, "queue")
-	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+	if err := makeFIFO(fifo); err != nil {
 		t.Skip("fifo not permitted: " + err.Error())
 	}
 	done := make(chan error, 1)

@@ -671,7 +671,7 @@ func secureResolve(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	within, err := filepath.Rel(resolvedRoot, real)
+	within, err := filepath.Rel(canonicalServedRoot(), real)
 	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) || filepath.IsAbs(within) {
 		return "", errors.New("path escapes served root")
 	}
@@ -722,16 +722,20 @@ func stateNameReserved(rel, base string) bool {
 }
 
 func relativeStatePath(statePath string) (string, bool) {
-	base := resolvedRoot
-	if base == "" {
-		base = root
-	}
+	base := canonicalServedRoot()
 	if base == "" || statePath == "" {
 		return "", false
 	}
 	realState, err := filepath.EvalSymlinks(statePath)
 	if err != nil {
-		realState = filepath.Clean(statePath)
+		// The state file may not exist yet. Canonicalize its existing parent
+		// so a symlinked temporary root still matches its sidecars on macOS.
+		parent, parentErr := filepath.EvalSymlinks(filepath.Dir(statePath))
+		if parentErr == nil {
+			realState = filepath.Join(parent, filepath.Base(statePath))
+		} else {
+			realState = filepath.Clean(statePath)
+		}
 	}
 	realBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
@@ -742,6 +746,24 @@ func relativeStatePath(statePath string) (string, bool) {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true
+}
+
+// canonicalServedRoot returns the physical root used for containment checks.
+// macOS commonly exposes temporary directories through a symlink (for example
+// /var -> /private/var), so comparing an EvalSymlinks result with the raw test
+// or command-line path would incorrectly report every file as outside the root.
+func canonicalServedRoot() string {
+	base := resolvedRoot
+	if base == "" {
+		base = root
+	}
+	if base == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(base); err == nil {
+		return real
+	}
+	return filepath.Clean(base)
 }
 
 func displaySharePath(rel string) string {
