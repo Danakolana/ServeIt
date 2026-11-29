@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -284,9 +285,11 @@ func TestBrowseServesLiteralFilenamesAndSymlinkDirectories(t *testing.T) {
 	names := map[string]string{
 		"nested/index.html": "index bytes",
 		"a#b.txt":           "hash bytes",
-		"what?.txt":         "question bytes",
 		"100%41.txt":        "percent bytes",
 		"فایل.txt":          "unicode bytes",
+	}
+	if runtime.GOOS != "windows" {
+		names["what?.txt"] = "question bytes"
 	}
 	for name, body := range names {
 		path := filepath.Join(dir, filepath.FromSlash(name))
@@ -313,22 +316,32 @@ func TestBrowseServesLiteralFilenamesAndSymlinkDirectories(t *testing.T) {
 		t.Fatalf("listing status = %d", recorder.Code)
 	}
 	body := recorder.Body.String()
-	for _, want := range []string{"/a%23b.txt", "/what%3F.txt", "/100%2541.txt", "/%D9%81%D8%A7%DB%8C%D9%84.txt", "/linked/"} {
+	wants := []string{"/a%23b.txt", "/100%2541.txt", "/%D9%81%D8%A7%DB%8C%D9%84.txt", "/linked/"}
+	if runtime.GOOS != "windows" {
+		wants = append(wants, "/what%3F.txt")
+	}
+	for _, want := range wants {
 		if !strings.Contains(body, want) {
 			t.Fatalf("listing does not contain escaped URL %q:\n%s", want, body)
 		}
 	}
 
-	for _, test := range []struct {
+	tests := []struct {
 		path string
 		want string
 	}{
 		{"/nested/index.html", "index bytes"},
 		{"/a%23b.txt", "hash bytes"},
-		{"/what%3F.txt", "question bytes"},
 		{"/100%2541.txt", "percent bytes"},
 		{"/%D9%81%D8%A7%DB%8C%D9%84.txt", "unicode bytes"},
-	} {
+	}
+	if runtime.GOOS != "windows" {
+		tests = append(tests, struct {
+			path string
+			want string
+		}{"/what%3F.txt", "question bytes"})
+	}
+	for _, test := range tests {
 		recorder := httptest.NewRecorder()
 		browseHandler(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
 		if recorder.Code != http.StatusOK || recorder.Body.String() != test.want {

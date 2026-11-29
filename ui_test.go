@@ -113,6 +113,9 @@ func TestAdminPasswordIsNotImplicitlyBrowserPassword(t *testing.T) {
 	root, resolvedRoot, password = dir, dir, "browser-secret"
 	stateFileOverride = filepath.Join(dir, "state.json")
 	t.Cleanup(func() {
+		if shareStore != nil && shareStore != previousStore {
+			shareStore.Close()
+		}
 		root, resolvedRoot = previousRoot, previousResolved
 		password, adminPassword = previousPassword, previousAdmin
 		adminPasswordGenerated, shareStore = previousGenerated, previousStore
@@ -176,6 +179,7 @@ func TestShareStorePrunesRetainedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	if len(store.shares) != 1 || store.shares[0].ID != "fresh" {
 		t.Fatalf("retained shares = %#v", store.shares)
 	}
@@ -806,6 +810,9 @@ func TestLegacyShareStateIsLoadedWithServeItWritePath(t *testing.T) {
 	previousGenerated, previousStore := adminPasswordGenerated, shareStore
 	root, resolvedRoot, password = dir, dir, "main-password"
 	t.Cleanup(func() {
+		if shareStore != nil && shareStore != previousStore {
+			shareStore.Close()
+		}
 		root, resolvedRoot = previousRoot, previousResolved
 		password, adminPassword = previousPassword, previousAdminPassword
 		adminPasswordGenerated, shareStore = previousGenerated, previousStore
@@ -843,6 +850,9 @@ func TestStateFileConfigurationAndCorruptQuarantine(t *testing.T) {
 	password, adminPassword = "main", "admin"
 	stateFileOverride = statePath
 	t.Cleanup(func() {
+		if shareStore != nil && shareStore != previousStore {
+			shareStore.Close()
+		}
 		root, resolvedRoot = previousRoot, previousResolved
 		stateFileOverride, shareStore = previousOverride, previousStore
 		password, adminPassword = previousPassword, previousAdminPassword

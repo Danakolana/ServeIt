@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -212,8 +213,10 @@ func TestExactFilenamesAndUnshadowedRoutes(t *testing.T) {
 
 	dir := t.TempDir()
 	restoreRoot(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, "note "), []byte("spaced"), 0o644); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(dir, "note "), []byte("spaced"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "note"), []byte("plain"), 0o644); err != nil {
 		t.Fatal(err)
@@ -233,10 +236,12 @@ func TestExactFilenamesAndUnshadowedRoutes(t *testing.T) {
 	mux.HandleFunc("/d/", withAuth(browseHandler))
 	mux.HandleFunc("/", withAuth(browseHandler))
 
-	spaced := httptest.NewRecorder()
-	mux.ServeHTTP(spaced, httptest.NewRequest(http.MethodGet, "/d/note%20", nil))
-	if spaced.Body.String() != "spaced" {
-		t.Fatalf("spaced file body=%q status=%d", spaced.Body.String(), spaced.Code)
+	if runtime.GOOS != "windows" {
+		spaced := httptest.NewRecorder()
+		mux.ServeHTTP(spaced, httptest.NewRequest(http.MethodGet, "/d/note%20", nil))
+		if spaced.Body.String() != "spaced" {
+			t.Fatalf("spaced file body=%q status=%d", spaced.Body.String(), spaced.Code)
+		}
 	}
 	search := httptest.NewRecorder()
 	mux.ServeHTTP(search, httptest.NewRequest(http.MethodGet, "/search?q=", nil))
