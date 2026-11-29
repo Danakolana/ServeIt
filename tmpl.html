@@ -100,7 +100,7 @@ tbody tr.kbd{outline:2px solid #4f46e5;outline-offset:-2px}
 <nav>
   {{range $i,$c := .Parents}}
     {{if $i}}<span>/</span>{{end}}
-    <a href="{{pathEscape $c.Path}}">{{$c.Name}}</a>
+    <a dir="auto" href="{{contentURL $c.Path}}">{{$c.Name}}</a>
   {{end}}
 </nav>
 
@@ -134,9 +134,9 @@ tbody tr.kbd{outline:2px solid #4f46e5;outline-offset:-2px}
         </td>
         <td class="name">
           {{if .IsDir}}
-            <a href="/{{pathEscape .RelPath}}/">{{.Name}}</a>
+            <a dir="auto" href="{{contentURL .RelPath}}/">{{.Name}}</a>
           {{else}}
-            <a href="/{{pathEscape .RelPath}}" download>{{.Name}}</a>
+            <a dir="auto" href="{{contentURL .RelPath}}" download>{{.Name}}</a>
           {{end}}
         </td>
         <td class="size">{{if .IsDir}}—{{else}}{{humanSize .Size}}{{end}}</td>
@@ -225,7 +225,7 @@ async function doSearch(q) {
     statusEl.textContent   = data.length + (data.length === 200 ? '+ ' : ' ') + 'result' + (data.length === 1 ? '' : 's');
 
     data.forEach(item => {
-      const href    = '/' + item.relPath.split('/').map(encodeURIComponent).join('/') + (item.isDir ? '/' : '');
+      const href    = '/d/' + item.relPath.split('/').map(encodeURIComponent).join('/') + (item.isDir ? '/' : '');
       const icon    = item.isDir ? '📁' : '📄';
       const cls     = item.isDir ? 'icon-dir' : 'icon-file';
       const sz      = item.isDir ? '—' : humanSize(item.size);

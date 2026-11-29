@@ -77,7 +77,11 @@ td.num{text-align:right;color:#64748b;font-variant-numeric:tabular-nums}.select-
         <div class="field"><label for="share-note">Note</label><input id="share-note" maxlength="240" placeholder="Optional, one sentence"></div>
         <div class="field"><label for="idle">Idle timeout (minutes)</label><input id="idle" type="number" min="1" max="1440" value="15"></div>
         <div class="field"><label for="maximum">Maximum lifetime (minutes)</label><input id="maximum" type="number" min="1" max="1440" value="1440"></div>
-        <p class="hint">Each guest page view or download restarts the idle timer. The link still expires at the maximum lifetime, which cannot exceed 24 hours.</p>
+        <div class="field"><span>Expiry</span> <button type="button" class="secondary" data-preset="15">15 minutes</button> <button type="button" class="secondary" data-preset="60">1 hour</button> <button type="button" class="secondary" data-preset="today">Today</button></div>
+        <p id="expiry-preview" class="hint"></p>
+        <label class="hint"><input id="one-use" type="checkbox"> One download</label>
+        <p class="hint">Each guest page view or download restarts the idle timer. The link still expires at the maximum lifetime, which cannot exceed 24 hours. A one-download link stops after the first completed download.</p>
+        {{if .CurrentRel}}<button type="button" id="share-folder" class="secondary" data-path="{{.CurrentRel}}">Share this folder</button>{{end}}
         <button id="create-share" class="primary" disabled>Create share link</button>
         <div id="message"></div>
       </div>
@@ -130,6 +134,33 @@ function updateSelection() {
   createButton.disabled = count === 0;
 }
 checks.forEach(function(item){ item.addEventListener('change', updateSelection); });
+function previewExpiry(){
+  var idle = Number(document.getElementById('idle').value);
+  var maximum = Number(document.getElementById('maximum').value);
+  var now = new Date();
+  var at = new Date(now.getTime() + Math.min(idle, maximum) * 60000);
+  document.getElementById('expiry-preview').textContent = 'Expires ' + at.toLocaleString() + ' unless activity extends the idle timer.';
+}
+document.querySelectorAll('[data-preset]').forEach(function(button){
+  button.addEventListener('click', function(){
+    var minutes = button.dataset.preset === 'today' ? Math.max(1, Math.ceil((new Date().setHours(24,0,0,0) - Date.now()) / 60000)) : Number(button.dataset.preset);
+    if (minutes > 1440) minutes = 1440;
+    document.getElementById('idle').value = minutes;
+    document.getElementById('maximum').value = minutes;
+    previewExpiry();
+  });
+});
+['idle','maximum'].forEach(function(id){ document.getElementById(id).addEventListener('input', previewExpiry); });
+previewExpiry();
+var shareFolder = document.getElementById('share-folder');
+if (shareFolder) shareFolder.addEventListener('click', function(){
+  selectedPaths.clear();
+  selectedPaths.add(shareFolder.dataset.path);
+  checks.forEach(function(item){ item.checked = selectedPaths.has(item.value); });
+  updateSelection();
+  document.getElementById('selection-count').textContent = '1 selected · ' + shareFolder.dataset.path;
+  document.getElementById('idle').focus();
+});
 var selectAll = document.getElementById('select-all');
 if (selectAll) selectAll.addEventListener('change', function(){
   checks.forEach(function(item){ item.checked = selectAll.checked; });
@@ -147,7 +178,7 @@ createButton.addEventListener('click', async function(){
     var response = await fetch(apiBase + '/api/admin/shares', {
       method:'POST',
       headers:{'Content-Type':'application/json','X-ServeIt-Request':'admin'},
-      body:JSON.stringify({items:items,idleTimeoutMinutes:idle,maxLifetimeMinutes:maximum,title:document.getElementById('share-title').value,note:document.getElementById('share-note').value})
+      body:JSON.stringify({items:items,idleTimeoutMinutes:idle,maxLifetimeMinutes:maximum,title:document.getElementById('share-title').value,note:document.getElementById('share-note').value,oneUse:document.getElementById('one-use').checked})
     });
     var result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not create link');

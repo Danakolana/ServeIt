@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,8 @@ const (
 	shareExpiredDetail       = "The time limit has ended. Ask for a new link if you still need these files."
 	shareRevokedHeading      = "This link was revoked."
 	shareRevokedDetail       = "The person who shared these files withdrew access."
+	shareUsedHeading         = "This link was already used."
+	shareUsedDetail          = "It allowed one download, and that download has already started."
 	shareRetentionPeriod     = 30 * 24 * time.Hour
 	activityCoalesceDelay    = 250 * time.Millisecond
 )
@@ -106,6 +110,8 @@ type Share struct {
 	PageViews          int64
 	Downloads          int64
 	Revoked            bool
+	OneUse             bool
+	Used               bool
 }
 
 type ShareAdminView struct {
@@ -135,12 +141,14 @@ type ShareStore struct {
 	shares        []*Share
 	activityDirty bool
 	activityTimer *time.Timer
+	lockFile      *os.File
 }
 
 var (
 	errShareNotFound = errors.New("share not found")
 	errShareExpired  = errors.New("share expired")
 	errShareRevoked  = errors.New("share revoked")
+	errShareUsed     = errors.New("share used")
 	errShareDenied   = errors.New("path is not included in this share")
 	errShareStorage  = errors.New("share storage unavailable")
 )
@@ -227,7 +235,7 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !authenticateRequest(w, r, adminPassword, `Basic realm="ServeIt admin"`) {
+		if !authenticateRequest(w, r, adminPassword, `Basic realm="ServeIt admin"`, authAdminScope) {
 			return
 		}
 		next(w, r)
@@ -306,7 +314,7 @@ func adminHandler(w http.ResponseWriter, r *http.Request) {
 func sharesCollectionHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		etag := fmt.Sprintf(`"shares-%d"`, shareStore.Version())
+		etag := shareStore.listETag(time.Now())
 		w.Header().Set("ETag", etag)
 		if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
 			w.WriteHeader(http.StatusNotModified)
@@ -329,6 +337,7 @@ func sharesCollectionHandler(w http.ResponseWriter, r *http.Request) {
 			MaxLifetimeMinutes int
 			Title              string
 			Note               string
+			OneUse             bool
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		decoder := json.NewDecoder(r.Body)
@@ -360,7 +369,7 @@ func sharesCollectionHandler(w http.ResponseWriter, r *http.Request) {
 			writeShareError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		created, err := shareStore.Create(items, request.IdleTimeoutMinutes, request.MaxLifetimeMinutes, title, note)
+		created, err := shareStore.Create(items, request.IdleTimeoutMinutes, request.MaxLifetimeMinutes, title, note, request.OneUse)
 		if err != nil {
 			writeShareError(w, http.StatusInternalServerError, "Could not create share")
 			return
@@ -430,6 +439,7 @@ func shareQRHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func shareHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Robots-Tag", "noindex")
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/s/"), "/")
 	token, extra, found := strings.Cut(rest, "/")
 	if found && extra == "download" {
@@ -472,13 +482,23 @@ func shareHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !info.IsDir() {
+			if !info.Mode().IsRegular() {
+				http.Error(w, "This path is not included in the share.", http.StatusForbidden)
+				return
+			}
 			trackDownload := r.Method == http.MethodGet && r.Header.Get("Range") == ""
+			if trackDownload && shared.OneUse {
+				if err := shareStore.BeginOneUse(token); err != nil {
+					serveShareError(w, err)
+					return
+				}
+			}
 			writer := w
 			statusWriter := &responseStatusWriter{ResponseWriter: w}
 			if trackDownload {
 				writer = statusWriter
 			}
-			if err := serveRootFile(writer, r, rel); err != nil {
+			if err := serveRootFile(writer, r, rel, "", func(candidate string) bool { return shareAllows(&shared, candidate) }); err != nil {
 				http.NotFound(w, r)
 				return
 			}
@@ -502,13 +522,15 @@ func shareHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		entries = visible
 	}
-	shared, err = shareStore.Touch(token, rel, false)
-	if err != nil {
-		if serveShareGonePage(w, r, err) {
+	if r.Method == http.MethodGet {
+		shared, err = shareStore.Touch(token, rel, false)
+		if err != nil {
+			if serveShareGonePage(w, r, err) {
+				return
+			}
+			serveShareError(w, err)
 			return
 		}
-		serveShareError(w, err)
-		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -559,6 +581,9 @@ func normalizeShareItems(paths []string) ([]ShareItem, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot read path: %s", rel)
 		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("only regular files and folders can be shared: %s", rel)
+		}
 		seen[rel] = true
 		items = append(items, ShareItem{Path: rel, Name: info.Name(), IsDir: info.IsDir()})
 	}
@@ -576,7 +601,7 @@ func selectedEntries(shared *Share) []Entry {
 			continue
 		}
 		info, err := os.Stat(abs)
-		if err != nil {
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
 			continue
 		}
 		entries = append(entries, Entry{Name: item.Path, RelPath: item.Path, IsDir: info.IsDir(), Size: info.Size(), ModTime: info.ModTime()})
@@ -614,7 +639,10 @@ func shareAllows(shared *Share, rel string) bool {
 }
 
 func cleanShareRel(raw string, allowEmpty bool) (string, error) {
-	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	if strings.ContainsRune(raw, 0) {
+		return "", errors.New("invalid path")
+	}
 	if raw == "" || raw == "." {
 		if allowEmpty {
 			return "", nil
@@ -627,6 +655,9 @@ func cleanShareRel(raw string, allowEmpty bool) (string, error) {
 	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(raw)))
 	if cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") || filepath.IsAbs(cleaned) {
 		return "", errors.New("path escapes root")
+	}
+	if err := rejectUnsafePath(cleaned); err != nil {
+		return "", err
 	}
 	return cleaned, nil
 }
@@ -647,12 +678,21 @@ func secureResolve(rel string) (string, error) {
 	if isShareStatePath(filepath.ToSlash(within)) {
 		return "", errors.New("path is reserved for share state")
 	}
+	if isHiddenPath(filepath.ToSlash(within)) {
+		return "", errors.New("path is hidden")
+	}
 	return real, nil
 }
 
 func isShareStatePath(rel string) bool {
+	rel = filepath.ToSlash(rel)
 	for _, filename := range []string{shareStateFilename, legacyShareStateFilename} {
-		if rel == filename || strings.HasPrefix(rel, filename+".") || strings.HasPrefix(rel, filename+"/") {
+		if stateNameReserved(rel, filename) {
+			return true
+		}
+	}
+	for _, statePath := range activeStatePaths {
+		if stateRel, ok := relativeStatePath(statePath); ok && stateNameReserved(rel, stateRel) {
 			return true
 		}
 	}
@@ -669,6 +709,39 @@ func isShareStatePath(rel string) bool {
 		}
 	}
 	return false
+}
+
+func stateNameReserved(rel, base string) bool {
+	if base == "" {
+		return false
+	}
+	if rel == base || strings.HasPrefix(rel, base+"/") || strings.HasPrefix(rel, base+".") {
+		return true
+	}
+	return false
+}
+
+func relativeStatePath(statePath string) (string, bool) {
+	base := resolvedRoot
+	if base == "" {
+		base = root
+	}
+	if base == "" || statePath == "" {
+		return "", false
+	}
+	realState, err := filepath.EvalSymlinks(statePath)
+	if err != nil {
+		realState = filepath.Clean(statePath)
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = filepath.Clean(base)
+	}
+	rel, err := filepath.Rel(realBase, realState)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
 }
 
 func displaySharePath(rel string) string {
@@ -725,23 +798,30 @@ func sharedBreadcrumbs(shared *Share, rel string) []Crumb {
 
 func loadShareStore(path string) (*ShareStore, error) {
 	store := &ShareStore{path: path}
+	lockFile, err := acquireStateLock(path)
+	if err != nil {
+		return nil, err
+	}
+	store.lockFile = lockFile
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return store, nil
 	}
 	if err != nil {
+		store.Close()
 		return nil, err
 	}
-	if len(data) > 0 {
-		if err := json.Unmarshal(data, &store.shares); err != nil {
-			backup := path + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
-			if renameErr := os.Rename(path, backup); renameErr != nil {
-				return nil, fmt.Errorf("state file is corrupt and could not be quarantined: %w", renameErr)
-			}
-			log.Printf("warning: corrupt share state moved to %s", backup)
-			return store, nil
+	shares, err := decodeShareRecords(data)
+	if err != nil {
+		backup := path + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+		if renameErr := os.Rename(path, backup); renameErr != nil {
+			store.Close()
+			return nil, fmt.Errorf("state file is corrupt and could not be quarantined: %w", renameErr)
 		}
+		log.Printf("warning: corrupt share state moved to %s", backup)
+		return store, nil
 	}
+	store.shares = shares
 	if store.prune(time.Now()) {
 		if err := store.persistSnapshot(store.shares); err != nil {
 			log.Printf("warning: could not persist pruned share state: %v", err)
@@ -750,10 +830,48 @@ func loadShareStore(path string) (*ShareStore, error) {
 	return store, nil
 }
 
+func decodeShareRecords(data []byte) ([]*Share, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, err
+	}
+	shares := make([]*Share, 0, len(raw))
+	for _, item := range raw {
+		if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+			return nil, errors.New("share record is null")
+		}
+		var share Share
+		if err := json.Unmarshal(item, &share); err != nil {
+			return nil, err
+		}
+		if share.Token == "" && share.ID == "" {
+			return nil, errors.New("share record is missing its identity")
+		}
+		if len(share.Items) > maxShareItems {
+			return nil, errors.New("share record exceeds the item limit")
+		}
+		shares = append(shares, &share)
+	}
+	return shares, nil
+}
+
+func (store *ShareStore) Close() {
+	releaseStateLock(store.lockFile)
+	store.lockFile = nil
+}
+
 func (store *ShareStore) prune(now time.Time) bool {
 	kept := store.shares[:0]
 	changed := false
 	for _, share := range store.shares {
+		if share == nil {
+			changed = true
+			continue
+		}
 		deadline := share.HardExpiresAt
 		if share.Revoked {
 			deadline = share.LastActivityAt
@@ -768,7 +886,7 @@ func (store *ShareStore) prune(now time.Time) bool {
 	return changed
 }
 
-func (store *ShareStore) Create(items []ShareItem, idleMinutes, maxMinutes int, title, note string) (Share, error) {
+func (store *ShareStore) Create(items []ShareItem, idleMinutes, maxMinutes int, title, note string, oneUse bool) (Share, error) {
 	id, err := randomSecret(9)
 	if err != nil {
 		return Share{}, err
@@ -783,7 +901,7 @@ func (store *ShareStore) Create(items []ShareItem, idleMinutes, maxMinutes int, 
 	if expiry.After(hardExpiry) {
 		expiry = hardExpiry
 	}
-	created := &Share{ID: id, Token: token, Items: items, CreatedAt: now, LastActivityAt: now, ExpiresAt: expiry, HardExpiresAt: hardExpiry, IdleTimeoutMinutes: idleMinutes, MaxLifetimeMinutes: maxMinutes, Title: title, Note: note}
+	created := &Share{ID: id, Token: token, Items: items, CreatedAt: now, LastActivityAt: now, ExpiresAt: expiry, HardExpiresAt: hardExpiry, IdleTimeoutMinutes: idleMinutes, MaxLifetimeMinutes: maxMinutes, Title: title, Note: note, OneUse: oneUse}
 	store.persistMu.Lock()
 	defer store.persistMu.Unlock()
 	store.mu.Lock()
@@ -1023,7 +1141,7 @@ func (store *ShareStore) writeSnapshot(shares []*Share) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temporary, store.path); err != nil {
+	if err := replaceFile(temporary, store.path); err != nil {
 		return err
 	}
 	removeTemporary = false
@@ -1034,6 +1152,67 @@ func (store *ShareStore) writeSnapshot(shares []*Share) error {
 	return nil
 }
 
+func (store *ShareStore) BeginOneUse(token string) error {
+	store.persistMu.Lock()
+	defer store.persistMu.Unlock()
+	store.mu.Lock()
+	var target *Share
+	for _, item := range store.shares {
+		if item != nil && item.Token == token {
+			target = item
+			break
+		}
+	}
+	if target == nil {
+		store.mu.Unlock()
+		return errShareNotFound
+	}
+	if !target.OneUse {
+		store.mu.Unlock()
+		return nil
+	}
+	if err := shareAccessError(target, time.Now()); err != nil {
+		store.mu.Unlock()
+		return err
+	}
+	target.Used = true
+	shares := cloneShares(store.shares)
+	store.mu.Unlock()
+	if err := store.writeSnapshot(shares); err != nil {
+		store.mu.Lock()
+		target.Used = false
+		store.mu.Unlock()
+		return fmt.Errorf("%w: %v", errShareStorage, err)
+	}
+	store.mu.Lock()
+	store.version++
+	store.mu.Unlock()
+	return nil
+}
+
+func (store *ShareStore) listETag(now time.Time) string {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%d\n", store.version)
+	for _, item := range store.shares {
+		if item == nil {
+			continue
+		}
+		status := "active"
+		switch {
+		case item.Revoked:
+			status = "revoked"
+		case item.Used:
+			status = "used"
+		case !now.Before(item.ExpiresAt) || !now.Before(item.HardExpiresAt):
+			status = "expired"
+		}
+		fmt.Fprintf(hash, "%s %s\n", item.ID, status)
+	}
+	return `"` + hex.EncodeToString(hash.Sum(nil))[:16] + `"`
+}
+
 func (store *ShareStore) Flush() error {
 	store.persistMu.Lock()
 	defer store.persistMu.Unlock()
@@ -1042,6 +1221,10 @@ func (store *ShareStore) Flush() error {
 		if store.activityTimer != nil {
 			store.activityTimer.Stop()
 			store.activityTimer = nil
+		}
+		if !store.activityDirty {
+			store.mu.Unlock()
+			return nil
 		}
 		shares := cloneShares(store.shares)
 		version := store.version
@@ -1083,6 +1266,9 @@ func makeAdminView(r *http.Request, item Share) ShareAdminView {
 	if item.Revoked {
 		status = "revoked"
 		remaining = 0
+	} else if item.Used {
+		status = "used"
+		remaining = 0
 	} else if !now.Before(item.ExpiresAt) || !now.Before(item.HardExpiresAt) {
 		status = "expired"
 		remaining = 0
@@ -1095,20 +1281,51 @@ func requestBaseURL(r *http.Request) string {
 	if publicBaseURL != "" {
 		return publicBaseURL
 	}
-	port := serverPort
-	if port == "" {
-		_, port, _ = net.SplitHostPort(r.Host)
-	}
-	if port != "" {
-		if discovered, _ := discoverLANURLs(port); len(discovered) > 0 {
-			return discovered[0]
-		}
-	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
+	if origin, ok := reachableRequestOrigin(scheme, r.Host); ok {
+		return origin
+	}
+	if serverPort != "" {
+		if discovered, _ := discoverLANURLs(serverPort); len(discovered) > 0 && !localOnlyURL(discovered[0]) {
+			return discovered[0]
+		}
+	}
+	if r.Host == "" {
+		return scheme + "://127.0.0.1"
+	}
 	return scheme + "://" + r.Host
+}
+
+func reachableRequestOrigin(scheme, host string) (string, bool) {
+	if host == "" {
+		return "", false
+	}
+	name := host
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		name = parsed
+	} else if strings.HasPrefix(host, "[") && strings.Contains(host, "]") {
+		name = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		if colon := strings.LastIndex(name, "]"); colon >= 0 {
+			name = name[:colon]
+		}
+	}
+	if ip := net.ParseIP(name); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "", false
+		}
+		return scheme + "://" + host, true
+	}
+	if strings.EqualFold(name, "localhost") {
+		return "", false
+	}
+	return scheme + "://" + host, true
+}
+
+func localOnlyURL(raw string) bool {
+	return strings.Contains(raw, "://127.0.0.1") || strings.Contains(raw, "://[::1]")
 }
 
 func normalizePublicURL(raw string) (string, error) {
@@ -1137,6 +1354,9 @@ func shareAccessError(item *Share, now time.Time) error {
 	if item.Revoked {
 		return errShareRevoked
 	}
+	if item.Used {
+		return errShareUsed
+	}
 	if !now.Before(item.ExpiresAt) || !now.Before(item.HardExpiresAt) {
 		return errShareExpired
 	}
@@ -1163,6 +1383,9 @@ func shareGoneCopy(err error) (string, string, bool) {
 	}
 	if errors.Is(err, errShareRevoked) {
 		return shareRevokedHeading, shareRevokedDetail, true
+	}
+	if errors.Is(err, errShareUsed) {
+		return shareUsedHeading, shareUsedDetail, true
 	}
 	return "", "", false
 }
@@ -1238,6 +1461,9 @@ func renderStartup(port string, width int) string {
 		facts = append(facts, [2]string{"Warning", "main browser has no password; use --password for shared networks"})
 	}
 	urls, skipped := discoverLANURLs(port)
+	if len(urls) == 1 && localOnlyURL(urls[0]) {
+		facts = append(facts, [2]string{"Reach", "this computer only"})
+	}
 	if skipped > 0 {
 		note := "Skipped 1 other address"
 		if skipped != 1 {
@@ -1498,37 +1724,63 @@ func runeLen(value string) int {
 	return n
 }
 
+type lanAddress struct {
+	ip      net.IP
+	virtual bool
+}
+
 func discoverLANURLs(port string) ([]string, int) {
-	var ips []net.IP
-	interfaces, err := net.Interfaces()
-	if err == nil {
+	var addresses []lanAddress
+	if interfaces, err := net.Interfaces(); err == nil {
 		for _, networkInterface := range interfaces {
 			if networkInterface.Flags&net.FlagUp == 0 || networkInterface.Flags&net.FlagLoopback != 0 {
 				continue
 			}
-			addresses, _ := networkInterface.Addrs()
-			for _, address := range addresses {
+			virtual := interfaceLooksVirtual(networkInterface.Name)
+			addrs, _ := networkInterface.Addrs()
+			for _, address := range addrs {
+				var ip net.IP
 				switch value := address.(type) {
 				case *net.IPNet:
-					ips = append(ips, value.IP)
+					ip = value.IP
 				case *net.IPAddr:
-					ips = append(ips, value.IP)
+					ip = value.IP
+				}
+				if ip != nil {
+					addresses = append(addresses, lanAddress{ip: ip, virtual: virtual})
 				}
 			}
 		}
 	}
 	if configured := net.ParseIP(serverAddress); configured != nil {
-		ips = append(ips, configured)
+		addresses = append(addresses, lanAddress{ip: configured})
 	}
-	return chooseLANURLs(port, ips)
+	return chooseLANURLs(port, addresses)
 }
 
-func chooseLANURLs(port string, ips []net.IP) ([]string, int) {
-	seen := make(map[string]bool)
-	var urls []string
-	var loopback net.IP
+func interfaceLooksVirtual(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "tun", "tap", "tailscale", "cni", "flannel", "cali", "lxc", "kube", "podman", "vethernet", "zt", "wg"} {
+		if strings.HasPrefix(lower, prefix) || strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func chooseLANURLs(port string, addresses []lanAddress) ([]string, int) {
+	type candidate struct {
+		url     string
+		rank    int
+		virtual bool
+	}
+	var candidates []candidate
+	seen := map[string]bool{}
 	skipped := 0
-	for _, ip := range ips {
+	var loopback net.IP
+	hasPhysical := false
+	for _, address := range addresses {
+		ip := address.ip
 		if ip == nil {
 			continue
 		}
@@ -1538,28 +1790,48 @@ func chooseLANURLs(port string, ips []net.IP) ([]string, int) {
 			}
 			continue
 		}
-		ip4 := ip.To4()
-		if ip4 != nil && (ip4[0] != 192 || ip4[1] != 168) {
-			if !seen["skip:"+ip4.String()] {
-				seen["skip:"+ip4.String()] = true
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || !ip.IsPrivate() {
+			key := "skip:" + ip.String()
+			if !seen[key] {
+				seen[key] = true
 				skipped++
 			}
 			continue
 		}
-		if ip4 == nil && !ip.IsPrivate() {
-			if !seen["skip:"+ip.String()] {
-				seen["skip:"+ip.String()] = true
-				skipped++
+		rank := 2
+		if ip4 := ip.To4(); ip4 != nil {
+			if ip4[0] == 192 && ip4[1] == 168 {
+				rank = 0
+			} else {
+				rank = 1
 			}
-			continue
+		}
+		if address.virtual {
+			rank += 3
+		} else {
+			hasPhysical = true
 		}
 		base := lanURL(ip, port)
-		if !seen[base] {
-			seen[base] = true
-			urls = append(urls, base)
+		if seen[base] {
+			continue
 		}
+		seen[base] = true
+		candidates = append(candidates, candidate{url: base, rank: rank, virtual: address.virtual})
 	}
-	sort.Strings(urls)
+	var urls []string
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank < candidates[j].rank
+		}
+		return candidates[i].url < candidates[j].url
+	})
+	for _, item := range candidates {
+		if hasPhysical && item.virtual {
+			skipped++
+			continue
+		}
+		urls = append(urls, item.url)
+	}
 	if len(urls) == 0 {
 		if loopback != nil && loopback.To4() == nil {
 			return []string{lanURL(loopback, port)}, skipped

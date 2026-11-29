@@ -49,7 +49,16 @@ func templateFuncs() template.FuncMap {
 		"humanSize":  humanSize,
 		"formatTime": func(value time.Time) string { return value.Format("2006-01-02 15:04") },
 		"pathEscape": pathEscape,
+		"contentURL": contentURL,
 	}
+}
+
+func contentURL(value string) string {
+	value = strings.TrimPrefix(strings.ReplaceAll(value, "\\", "/"), "/")
+	if value == "" || value == "." {
+		return "/d/"
+	}
+	return "/d/" + pathEscape(value)
 }
 
 func pathEscape(value string) string {
@@ -168,11 +177,14 @@ func themeHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func safeThemeReturn(value string) string {
-	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
+	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.HasPrefix(value, "/\\") {
 		return "/"
 	}
-	parsed, err := url.ParseRequestURI(value)
-	if err != nil || parsed.IsAbs() || parsed.Host != "" {
+	if strings.ContainsAny(value, "\\\u0000") || strings.Contains(value, "://") {
+		return "/"
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Path == "" || !strings.HasPrefix(parsed.Path, "/") {
 		return "/"
 	}
 	return value

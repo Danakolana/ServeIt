@@ -114,11 +114,13 @@ On Windows, use `ServeIt.exe`; the flags are the same.
 | `--public-url` | auto-detected LAN URL | Canonical `http://` or `https://` origin used in guest links and QR codes. Set this when ServeIt is behind a reverse proxy. |
 | `--allow-host` | local names and addresses | Additional Host name or IP accepted by the server. Repeat the flag for multiple names. |
 | `--state-file` | per-user ServeIt state path | Store share metadata outside the served directory. Relative paths are resolved from the current working directory. `SERVEIT_STATE_FILE` provides the same setting. |
-| `--show-hidden` | false | Include path segments beginning with `.` in browsing, search, shares, and downloads. |
+| `--show-hidden` | false | Include dotfiles and, on macOS and Windows, files marked hidden by the filesystem. The share-state file and its temporary and quarantine names stay hidden. |
+| `--allow-sensitive-root` | false | Permit serving the filesystem root or your home directory. Without it, ServeIt refuses those locations. |
+| `--version` | | Print the version and exit. |
 
-The equivalent environment variables are `SERVEIT_PASSWORD` and `SERVEIT_ADMIN_PASSWORD`. A flag value takes precedence over its password file, which takes precedence over the environment variable. Password files must be readable only by the current user.
+The equivalent environment variables are `SERVEIT_PASSWORD` and `SERVEIT_ADMIN_PASSWORD`. A flag value takes precedence over its password file, which takes precedence over the environment variable. On Unix, password files must be readable only by the current user. On Windows, Go's permission bits do not describe ACLs, so the file's access control list is what limits who can read it. An explicitly supplied password file or environment variable that is empty is rejected.
 
-Startup QR codes prefer `192.168.x.x` addresses and may include private IPv6 addresses such as `fd00::/8`. Docker, VM, link-local, and other interface ranges are skipped to reduce the chance of scanning an unusable address. If no usable LAN address exists, ServeIt displays a loopback address for local access. Guest-link QR codes use `--public-url` when it is configured.
+Startup QR codes prefer a physical `192.168.x.x` address, then other physical private addresses (`10.x`, `172.16–31.x`, and private IPv6). Virtual interfaces such as Docker and VM bridges are used only when no physical private address exists. Link-local addresses are skipped. If nothing reachable remains, ServeIt shows a loopback address and labels it as this computer only. Guest links prefer `--public-url`. Otherwise an admin request on a validated, non-loopback host uses that host and the request's HTTP or HTTPS scheme.
 
 When `--public-url` is set, it is used instead of request headers, so a forged `Host` or `X-Forwarded-Proto` header cannot change generated links.
 
@@ -159,14 +161,16 @@ ServeIt focuses on temporary, selective, read-only sharing. Other tools may be a
 
 ServeIt is intended for a trusted local network. It is not hardened for direct exposure to the public Internet.
 
-- **HTTP is unencrypted.** Basic authentication controls access but does not encrypt passwords, share URLs, or files in transit. Use an HTTPS reverse proxy or tunnel if the network is not trusted.
+- **HTTP is unencrypted unless you put TLS in front.** Basic authentication controls access but does not encrypt passwords, share URLs, or files in transit. Startup QR payloads include the Basic Auth user and password when a door has a password, so a scan signs in without a prompt. Use an HTTPS reverse proxy and `--public-url` when the network is not trusted.
+- **Share tokens and the state file are secrets on disk.** The state file, its lock, its temporary sibling, and quarantine copies are reserved even when hidden files are shown. Prefer the default location outside the served folder. On Windows, POSIX mode bits do not protect that file; the directory ACL does.
 - **The main browser exposes the whole configured root.** With no `--password`, anyone who can reach the server can browse and download it. Hidden path segments are excluded by default; use `--show-hidden` only when that is intentional.
 - **Guest links are the isolation boundary.** A guest can access only the files and folder descendants selected when the link was created. Anyone who obtains the URL can use it until it expires or is revoked.
 - **Admin credentials matter.** ServeIt generates a separate admin password unless `--admin-password`, `--admin-password-file`, or `SERVEIT_ADMIN_PASSWORD` supplies one. The main-browser password never implicitly grants admin access.
 - **Browser scripts use a restrictive CSP.** Embedded classic scripts receive a per-response nonce; external theme scripts are limited to same-origin assets.
 - **Revocation affects new requests.** A transfer that has already started may finish sending bytes; revoking the link blocks subsequent requests.
 - **Admin mutations use same-origin request checks.** Share creation and revocation require the admin request header and JSON content type, and reject a mismatched `Origin` when one is supplied.
-- **Share state is reserved.** Temporary-link metadata is stored in a per-user ServeIt state file outside the served root by default. Use `--state-file` or `SERVEIT_STATE_FILE` to choose a location. Existing `.serveit-shares.json` and `.lanserve-shares.json` files under the served root are migrated on first use, while aliases to the active state file remain hidden from browsing, search, guest links, and ZIP downloads. Corrupt state is quarantined with a timestamped backup instead of being overwritten.
+- **Share state is reserved.** Temporary-link metadata is stored in a per-user ServeIt state file outside the served root by default. Use `--state-file` or `SERVEIT_STATE_FILE` to choose a location. Existing `.serveit-shares.json` and `.lanserve-shares.json` files under the served root are migrated on first use. The active file, its aliases, `.tmp`, `.lock`, and `.corrupt-*` names stay out of browsing, search, guest links, and ZIP downloads. Corrupt state is quarantined with a timestamped backup and the process starts from an empty store. One ServeIt process holds the state file; a second process exits instead of overwriting it. A clean shutdown does not rewrite an unchanged file. If the final activity flush fails, the process exits nonzero.
+- **Archive downloads recheck files as they are read.** A path that is replaced with a symlink, renamed, or grown past the planned size fails that entry instead of packing the new bytes. Only regular files and directories are listed, shared, or archived. Single-file downloads use `/d/…`, so a file named `search` or `admin` is still reachable; the older `/path` bookmarks keep working when they do not collide with those routes.
 
 Security-default improvements are tracked in the [roadmap](BACKLOG.md). If you discover a vulnerability, avoid including secrets or private share URLs in a public issue.
 
@@ -180,7 +184,7 @@ Security-default improvements are tracked in the [roadmap](BACKLOG.md). If you d
 
 ### The expected QR code is missing
 
-ServeIt prefers `192.168.0.0/16` and private IPv6 addresses for startup QR codes. Addresses belonging to Docker, virtual machines, link-local interfaces, and other ranges are skipped. If no usable LAN address is found, type the reachable address manually.
+ServeIt ranks physical private addresses ahead of virtual ones and prefers `192.168.0.0/16` when it is present. Link-local addresses are skipped. If the panel says the address is for this computer only, type the reachable address manually.
 
 ### macOS blocks the binary
 

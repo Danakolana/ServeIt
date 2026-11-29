@@ -16,17 +16,21 @@
     }
     document.addEventListener('keydown', function (event) {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key !== 'j' && event.key !== 'k' && event.key !== ' ' && event.key !== 'Enter') return;
+      var moveDown = event.code === 'KeyJ' || event.key === 'j';
+      var moveUp = event.code === 'KeyK' || event.key === 'k';
+      var toggle = event.code === 'Space' || event.key === ' ';
+      var open = event.code === 'Enter' || event.key === 'Enter';
+      if (!moveDown && !moveUp && !toggle && !open) return;
       var active = document.activeElement;
       var tag = active && active.tagName ? active.tagName.toLowerCase() : '';
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button' || (active && active.isContentEditable)) return;
-      if (event.key === 'j' || event.key === 'k') {
+      if (moveDown || moveUp) {
         event.preventDefault();
-        move(event.key === 'j' ? 1 : -1);
+        move(moveDown ? 1 : -1);
         return;
       }
       if (!cursor) return;
-      if (event.key === ' ') {
+      if (toggle) {
         var box = cursor.querySelector('.pick, .item-check');
         if (!box) return;
         event.preventDefault();

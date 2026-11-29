@@ -52,8 +52,11 @@ shot() {
 SHARE_JSON="$(
   curl -fsS -u "admin:${ADMIN_PASS}" -X POST "http://127.0.0.1:$PORT/api/admin/shares" \
     -H 'Content-Type: application/json' \
+    -H 'X-ServeIt-Request: admin' \
     -d '{"items":["budget.csv","Photos"],"idleTimeoutMinutes":15,"maxLifetimeMinutes":60}'
 )"
+python3 -c 'import json,sys; body=json.loads(sys.argv[1]);
+assert body.get("URL"), body' "$SHARE_JSON"
 TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["URL"].rstrip("/").split("/")[-1])' "$SHARE_JSON")"
 
 shot "http://127.0.0.1:$PORT/" "$DOCS/file-browser.png"

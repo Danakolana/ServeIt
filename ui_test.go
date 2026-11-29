@@ -46,11 +46,11 @@ func TestConfiguredSecretsAndConstantTimeAuth(t *testing.T) {
 	limited := newAuthLimiter()
 	now := time.Unix(1_700_000_000, 0)
 	for i := 0; i < authFailureLimit; i++ {
-		if !limited.allow("client", now) {
+		if !limited.allow("browser", "client", now) {
 			t.Fatalf("attempt %d was blocked too early", i)
 		}
 	}
-	if limited.allow("client", now) {
+	if limited.allow("browser", "client", now) {
 		t.Fatal("authentication limiter did not block the next attempt")
 	}
 }
@@ -211,9 +211,12 @@ func TestShareActivityIsCoalescedAndFlushed(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		persisted, err := loadShareStore(path)
-		if err == nil && len(persisted.shares) == 1 && persisted.shares[0].Downloads == 2 {
-			return
+		data, err := os.ReadFile(path)
+		if err == nil {
+			var persisted []Share
+			if json.Unmarshal(data, &persisted) == nil && len(persisted) == 1 && persisted[0].Downloads == 2 {
+				return
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -873,7 +876,7 @@ func TestStateFileIdentityProtectsAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(actual, alias); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink not permitted: " + err.Error())
 	}
 	previousRoot, previousPaths := root, activeStatePaths
 	root, activeStatePaths = dir, []string{actual}

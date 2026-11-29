@@ -20,7 +20,7 @@
     <a class="link" href="/admin">Share</a>
   </header>
 
-  <nav class="path" aria-label="Current folder">{{range $i,$c := .Parents}}{{if $i}}<i>/</i>{{end}}<a dir="auto" href="{{pathEscape $c.Path}}">{{if $i}}{{$c.Name}}{{else}}Files{{end}}</a>{{end}}</nav>
+  <nav class="path" aria-label="Current folder">{{range $i,$c := .Parents}}{{if $i}}<i>/</i>{{end}}<a dir="auto" href="{{contentURL $c.Path}}">{{if $i}}{{$c.Name}}{{else}}Files{{end}}</a>{{end}}</nav>
 
   <main>
     <div id="dirs">
@@ -36,7 +36,7 @@
         {{range .Entries}}
           <tr data-name="{{.Name}}" data-dir="{{if .IsDir}}1{{else}}0{{end}}" data-size="{{if .IsDir}}0{{else}}{{.Size}}{{end}}" data-mtime="{{.ModTime.Unix}}">
             <td class="pk"><input class="pick" type="checkbox" value="{{.RelPath}}" aria-label="Select {{.Name}}"></td>
-            <td class="nm">{{if .IsDir}}<a dir="auto" href="/{{pathEscape .RelPath}}/"><svg class="ic dir"><use href="#i-dir"/></svg>{{.Name}}</a>{{else}}<a dir="auto" href="/{{pathEscape .RelPath}}" download><svg class="ic"><use href="#i-file"/></svg>{{.Name}}</a>{{end}}</td>
+            <td class="nm">{{if .IsDir}}<a dir="auto" href="{{contentURL .RelPath}}/"><svg class="ic dir"><use href="#i-dir"/></svg>{{.Name}}</a>{{else}}<a dir="auto" href="{{contentURL .RelPath}}" download><svg class="ic"><use href="#i-file"/></svg>{{.Name}}</a>{{end}}</td>
             <td class="num">{{if .IsDir}}–{{else}}{{humanSize .Size}}{{end}}</td>
             <td class="when">{{formatTime .ModTime}}</td>
           </tr>

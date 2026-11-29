@@ -88,7 +88,11 @@ const (
 	authFailureWindow     = time.Minute
 	authFailureLimit      = 10
 	authBlockDuration     = 30 * time.Second
+	authBrowserScope      = "browser"
+	authAdminScope        = "admin"
 )
+
+var buildVersion = "dev"
 
 // ─── globals ─────────────────────────────────────────────────────────────────
 
@@ -105,8 +109,9 @@ var (
 )
 
 type authLimiter struct {
-	mu      sync.Mutex
-	clients map[string]authAttempt
+	mu        sync.Mutex
+	clients   map[string]authAttempt
+	lastPrune time.Time
 }
 
 type authAttempt struct {
@@ -117,9 +122,11 @@ type authAttempt struct {
 
 func newAuthLimiter() *authLimiter { return &authLimiter{clients: make(map[string]authAttempt)} }
 
-func (l *authLimiter) allow(key string, now time.Time) bool {
+func (l *authLimiter) allow(scope, host string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.pruneLocked(now)
+	key := scope + "\n" + host
 	attempt := l.clients[key]
 	if now.Before(attempt.blocked) {
 		return false
@@ -135,10 +142,25 @@ func (l *authLimiter) allow(key string, now time.Time) bool {
 	return attempt.blocked.IsZero()
 }
 
-func (l *authLimiter) success(key string) {
+func (l *authLimiter) success(scope, host string) {
 	l.mu.Lock()
-	delete(l.clients, key)
+	delete(l.clients, scope+"\n"+host)
 	l.mu.Unlock()
+}
+
+func (l *authLimiter) pruneLocked(now time.Time) {
+	if len(l.clients) < 256 && now.Sub(l.lastPrune) < time.Minute {
+		return
+	}
+	l.lastPrune = now
+	for key, attempt := range l.clients {
+		if now.Before(attempt.blocked) {
+			continue
+		}
+		if attempt.started.IsZero() || now.Sub(attempt.started) >= authFailureWindow {
+			delete(l.clients, key)
+		}
+	}
 }
 
 func constantTimeEqual(left, right string) bool {
@@ -171,12 +193,21 @@ func main() {
 	var allowHostFlags stringListFlag
 	flag.Var(&allowHostFlags, "allow-host", "additional Host name or IP accepted by the server (repeatable)")
 	dir := flag.String("dir", ".", "directory to serve")
+	allowSensitiveRoot := flag.Bool("allow-sensitive-root", false, "allow serving the filesystem root or the current user's home directory")
+	showVersion := flag.Bool("version", false, "print the ServeIt version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("ServeIt", buildVersion)
+		return
+	}
 
 	var err error
 	root, err = filepath.Abs(*dir)
 	if err != nil {
 		log.Fatalf("cannot resolve directory: %v", err)
+	}
+	if reason := sensitiveRootReason(root); reason != "" && !*allowSensitiveRoot {
+		log.Fatalf("refusing to serve the %s (%s); choose a dedicated folder or pass --allow-sensitive-root", reason, root)
 	}
 	password, err = configuredSecret(*pass, *passwordFile, "SERVEIT_PASSWORD")
 	if err != nil {
@@ -222,6 +253,7 @@ func main() {
 		log.Fatalf("cannot load UI assets: %v", err)
 	}
 	mux.HandleFunc("/s/", shareHandler)
+	mux.HandleFunc("/d/", withAuth(browseHandler))
 	mux.HandleFunc("/admin", withAdminAuth(adminHandler))
 	mux.HandleFunc("/admin/", withAdminAuth(adminHandler))
 	mux.HandleFunc("/api/admin/shares", withAdminAuth(sharesCollectionHandler))
@@ -238,6 +270,8 @@ func main() {
 	server := &http.Server{
 		Handler:           hostValidation(securityHeaders(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	if err := serveWithSignals(server, listener); err != nil {
 		log.Fatal(err)
@@ -274,12 +308,17 @@ func serveWithSignalChannel(server *http.Server, listener net.Listener, signals 
 			_ = server.Close()
 			<-shutdownDone
 		}
+		var flushErr error
 		if shareStore != nil {
 			if err := shareStore.Flush(); err != nil {
 				log.Printf("share state flush during shutdown: %v", err)
+				flushErr = err
 			}
 		}
 		err := <-serveErr
+		if flushErr != nil {
+			return flushErr
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -292,7 +331,7 @@ func serveWithSignalChannel(server *http.Server, listener net.Listener, signals 
 func withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if password != "" {
-			if !authenticateRequest(w, r, password, `Basic realm="ServeIt"`) {
+			if !authenticateRequest(w, r, password, `Basic realm="ServeIt"`, authBrowserScope) {
 				return
 			}
 		}
@@ -300,12 +339,12 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func authenticateRequest(w http.ResponseWriter, r *http.Request, expected, challenge string) bool {
+func authenticateRequest(w http.ResponseWriter, r *http.Request, expected, challenge, scope string) bool {
 	key := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(key); err == nil {
 		key = host
 	}
-	if !authLimiterStore.allow(key, time.Now()) {
+	if !authLimiterStore.allow(scope, key, time.Now()) {
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, "Too many authentication attempts", http.StatusTooManyRequests)
 		return false
@@ -316,7 +355,7 @@ func authenticateRequest(w http.ResponseWriter, r *http.Request, expected, chall
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return false
 	}
-	authLimiterStore.success(key)
+	authLimiterStore.success(scope, key)
 	return true
 }
 
@@ -329,16 +368,26 @@ func configuredSecret(flagValue, filePath, envName string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if info.Mode().Perm()&0o077 != 0 {
-			return "", fmt.Errorf("password file %s is accessible by other users", filePath)
+		if err := passwordFilePermitted(filePath, info); err != nil {
+			return "", err
 		}
 		data, err := os.ReadFile(filePath)
 		if err != nil {
 			return "", err
 		}
-		return strings.TrimRight(string(data), "\r\n"), nil
+		secret := strings.TrimRight(string(data), "\r\n")
+		if secret == "" {
+			return "", fmt.Errorf("password file %s is empty", filePath)
+		}
+		return secret, nil
 	}
-	return os.Getenv(envName), nil
+	if value, ok := os.LookupEnv(envName); ok {
+		if strings.TrimSpace(value) == "" {
+			return "", fmt.Errorf("%s is empty", envName)
+		}
+		return value, nil
+	}
+	return "", nil
 }
 
 func hostValidation(next http.Handler) http.Handler {
@@ -356,8 +405,37 @@ func hostAllowed(value string) bool {
 	if host == "" {
 		return false
 	}
-	_, ok := allowedHosts[host]
-	return ok
+	if _, ok := allowedHosts[host]; ok {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return interfaceHasIP(ip)
+}
+
+func interfaceHasIP(ip net.IP) bool {
+	networkInterfaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, networkInterface := range networkInterfaces {
+		addresses, _ := networkInterface.Addrs()
+		for _, address := range addresses {
+			var candidate net.IP
+			switch value := address.(type) {
+			case *net.IPNet:
+				candidate = value.IP
+			case *net.IPAddr:
+				candidate = value.IP
+			}
+			if candidate != nil && candidate.Equal(ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func canonicalHost(value string) string {
@@ -385,6 +463,9 @@ func buildAllowedHosts(listenAddress string, explicit []string) map[string]struc
 	if hostname, err := os.Hostname(); err == nil {
 		if host := canonicalHost(hostname); host != "" {
 			allowed[host] = struct{}{}
+			if !strings.Contains(host, ".") {
+				allowed[host+".local"] = struct{}{}
+			}
 		}
 	}
 	if host := canonicalHost(listenAddress); host != "" && host != "0.0.0.0" && host != "::" {
@@ -416,21 +497,67 @@ func buildAllowedHosts(listenAddress string, explicit []string) map[string]struc
 }
 
 func isHiddenPath(rel string) bool {
-	if showHidden {
+	if showHidden || rel == "" || rel == "." {
 		return false
 	}
+	base := resolvedRoot
+	if base == "" {
+		base = root
+	}
 	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
-		if part != "" && part != "." && strings.HasPrefix(part, ".") {
+		if part == "" || part == "." {
+			continue
+		}
+		if strings.HasPrefix(part, ".") {
 			return true
+		}
+		if base != "" {
+			base = filepath.Join(base, part)
+			if platformEntryHidden(base) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+func sensitiveRootReason(dir string) string {
+	cleaned, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		cleaned = filepath.Clean(dir)
+	}
+	if filepath.Dir(cleaned) == cleaned {
+		return "filesystem root"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	homeReal, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		homeReal = filepath.Clean(home)
+	}
+	if samePath(cleaned, homeReal) {
+		return "home directory"
+	}
+	return ""
+}
+
+func samePath(left, right string) bool {
+	leftInfo, leftErr := os.Stat(left)
+	rightInfo, rightErr := os.Stat(right)
+	if leftErr == nil && rightErr == nil {
+		return os.SameFile(leftInfo, rightInfo)
+	}
+	return filepath.Clean(left) == filepath.Clean(right)
+}
+
 // ─── browse handler ───────────────────────────────────────────────────────────
 
 func browseHandler(w http.ResponseWriter, r *http.Request) {
-	rel, err := cleanShareRel(strings.TrimPrefix(r.URL.Path, "/"), true)
+	requestPath := strings.TrimPrefix(r.URL.Path, "/d/")
+	requestPath = strings.TrimPrefix(requestPath, "/")
+	rel, err := cleanShareRel(requestPath, true)
 	if err != nil || isShareStatePath(rel) || isHiddenPath(rel) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
@@ -449,7 +576,11 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 
 	// if it's a file, serve it for download
 	if !info.IsDir() {
-		if err := serveRootFile(w, r, rel); err != nil {
+		if !info.Mode().IsRegular() {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if err := serveRootFile(w, r, rel, "", nil); err != nil {
 			http.NotFound(w, r)
 		}
 		return
@@ -477,23 +608,24 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func serveRootFile(w http.ResponseWriter, r *http.Request, rel string) error {
-	rootHandle, err := os.OpenRoot(resolvedRoot)
-	if err != nil {
-		return err
+func serveRootFile(w http.ResponseWriter, r *http.Request, rel string, resolved string, allow func(string) bool) error {
+	if resolved == "" {
+		abs, err := secureResolve(rel)
+		if err != nil {
+			return err
+		}
+		resolved, err = relInsideRoot(abs)
+		if err != nil {
+			return err
+		}
 	}
-	defer rootHandle.Close()
-	file, err := rootHandle.Open(filepath.FromSlash(rel))
+	file, info, err := openCheckedFile(rel, resolved, allow)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("path is a directory")
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file")
 	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": info.Name()}))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
@@ -517,7 +649,7 @@ func readDir(abs, rel string) ([]Entry, error) {
 		}
 		entryAbs := filepath.Join(abs, de.Name())
 		info, err := os.Stat(entryAbs)
-		if err != nil {
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
 			continue
 		}
 		entries = append(entries, Entry{
@@ -570,15 +702,19 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var results []SearchResult
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	results := []SearchResult{}
+	walkRoot := resolvedRoot
+	if walkRoot == "" {
+		walkRoot = root
+	}
+	_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if r.Context().Err() != nil {
 			return filepath.SkipAll
 		}
 		if err != nil {
 			return nil // skip unreadable
 		}
-		relPath, _ := filepath.Rel(root, path)
+		relPath, _ := filepath.Rel(walkRoot, path)
 		if isShareStatePath(filepath.ToSlash(relPath)) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -591,8 +727,11 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		}
+		if d.Type()&os.ModeSymlink == 0 && !d.IsDir() && !d.Type().IsRegular() {
+			return nil
+		}
 		if strings.Contains(strings.ToLower(d.Name()), q) {
-			rel, _ := filepath.Rel(root, path)
+			rel, _ := filepath.Rel(walkRoot, path)
 			rel = filepath.ToSlash(rel)
 			if _, err := secureResolve(rel); err != nil {
 				return nil

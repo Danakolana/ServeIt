@@ -24,6 +24,7 @@
   <main>
   {{if or .Title .Note}}<div class="guest-label">{{if .Title}}<h2>{{.Title}}</h2>{{end}}{{if .Note}}<p>{{.Note}}</p>{{end}}</div>{{end}}
   {{if .Entries}}
+    {{if gt (len .Entries) 1}}<p class="guest-label"><button type="button" class="btn" id="all-dl">Download all</button></p>{{end}}
     <table class="list" id="t" data-dl="/s/{{.Token}}/download">
       <thead><tr>
         <th class="pk"><input type="checkbox" id="all" aria-label="Select all"></th>

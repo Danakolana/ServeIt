@@ -14,13 +14,13 @@ import (
 )
 
 func TestChooseLANURLsPrefers192168(t *testing.T) {
-	urls, skipped := chooseLANURLs("8080", []net.IP{
-		net.ParseIP("192.168.1.20"),
-		net.ParseIP("172.17.0.1"),
-		net.ParseIP("10.1.1.1"),
-		net.ParseIP("169.254.4.4"),
-		net.ParseIP("127.0.0.1"),
-		net.ParseIP("192.168.1.20"),
+	urls, skipped := chooseLANURLs("8080", []lanAddress{
+		{ip: net.ParseIP("192.168.1.20")},
+		{ip: net.ParseIP("172.17.0.1"), virtual: true},
+		{ip: net.ParseIP("10.1.1.1"), virtual: true},
+		{ip: net.ParseIP("169.254.4.4")},
+		{ip: net.ParseIP("127.0.0.1")},
+		{ip: net.ParseIP("192.168.1.20")},
 	})
 	if skipped != 3 {
 		t.Fatalf("skipped = %d, want 3", skipped)
@@ -31,20 +31,35 @@ func TestChooseLANURLsPrefers192168(t *testing.T) {
 }
 
 func TestChooseLANURLsFallsBackToLoopback(t *testing.T) {
-	urls, skipped := chooseLANURLs("9000", []net.IP{net.ParseIP("172.17.0.1")})
+	urls, skipped := chooseLANURLs("9000", []lanAddress{{ip: net.ParseIP("100.64.0.1")}})
 	if skipped != 1 || len(urls) != 1 || urls[0] != "http://127.0.0.1:9000" {
 		t.Fatalf("urls=%#v skipped=%d", urls, skipped)
 	}
 }
 
 func TestChooseLANURLsSupportsPrivateIPv6(t *testing.T) {
-	urls, skipped := chooseLANURLs("9000", []net.IP{net.ParseIP("fd12:3456::20"), net.ParseIP("fe80::1")})
+	urls, skipped := chooseLANURLs("9000", []lanAddress{{ip: net.ParseIP("fd12:3456::20")}, {ip: net.ParseIP("fe80::1")}})
 	if skipped != 1 || len(urls) != 1 || urls[0] != "http://[fd12:3456::20]:9000" {
 		t.Fatalf("urls=%#v skipped=%d", urls, skipped)
 	}
-	urls, skipped = chooseLANURLs("9000", []net.IP{net.ParseIP("::1")})
+	urls, skipped = chooseLANURLs("9000", []lanAddress{{ip: net.ParseIP("::1")}})
 	if skipped != 0 || len(urls) != 1 || urls[0] != "http://[::1]:9000" {
 		t.Fatalf("IPv6 fallback urls=%#v skipped=%d", urls, skipped)
+	}
+}
+
+func TestChooseLANURLsRanksPhysicalPrivateAddresses(t *testing.T) {
+	urls, skipped := chooseLANURLs("8080", []lanAddress{
+		{ip: net.ParseIP("10.1.1.8")},
+		{ip: net.ParseIP("172.16.0.4"), virtual: true},
+		{ip: net.ParseIP("192.168.0.9")},
+	})
+	if skipped != 1 || len(urls) != 2 || urls[0] != "http://192.168.0.9:8080" || urls[1] != "http://10.1.1.8:8080" {
+		t.Fatalf("urls=%#v skipped=%d", urls, skipped)
+	}
+	urls, skipped = chooseLANURLs("8080", []lanAddress{{ip: net.ParseIP("172.16.5.5"), virtual: true}})
+	if skipped != 0 || len(urls) != 1 || urls[0] != "http://172.16.5.5:8080" {
+		t.Fatalf("virtual-only urls=%#v skipped=%d", urls, skipped)
 	}
 }
 
@@ -119,7 +134,7 @@ func TestDownloadRejectsMissingAndEscapingPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(dir, "link.txt")); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink not permitted: " + err.Error())
 	}
 	_, _, err := collectZipEntries([]string{"link.txt"}, nil)
 	if err == nil {
@@ -178,7 +193,7 @@ func TestShareDoesNotFollowSymlinkOutsideSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(dir, "private", "secret.txt"), filepath.Join(dir, "shared", "link.txt")); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink not permitted: " + err.Error())
 	}
 	share := Share{Items: []ShareItem{{Path: "shared", IsDir: true}}}
 	if shareAllows(&share, "shared/link.txt") {
@@ -245,7 +260,7 @@ func TestShareStateSymlinkCannotBeDownloaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(dir, shareStateFilename), filepath.Join(dir, "alias.json")); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink not permitted: " + err.Error())
 	}
 	if _, err := secureResolve("alias.json"); err == nil {
 		t.Fatal("share state alias resolved")
@@ -289,7 +304,7 @@ func TestBrowseServesLiteralFilenamesAndSymlinkDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(dir, "target"), filepath.Join(dir, "linked")); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink not permitted: " + err.Error())
 	}
 
 	recorder := httptest.NewRecorder()

@@ -27,12 +27,19 @@ var zipCopyBuffers = sync.Pool{New: func() any {
 	return &buffer
 }}
 
+var (
+	errPathNotShared = errors.New("this path is not included in the share")
+	errEntryChanged  = errors.New("a selected file changed before it could be packed")
+	errNotRegular    = errors.New("only regular files and folders can be downloaded")
+)
+
 type zipEntry struct {
-	abs  string
-	rel  string
-	name string
-	dir  bool
-	size int64
+	abs      string
+	rel      string
+	resolved string
+	name     string
+	dir      bool
+	size     int64
 }
 
 func downloadHandler(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +48,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	paths, err := readDownloadPaths(r)
+	paths, err := readDownloadPaths(w, r)
 	if err != nil {
 		writeShareError(w, http.StatusBadRequest, "Invalid request body")
 		return
@@ -63,7 +70,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 		writeShareJSON(w, http.StatusOK, zipPlan(entries, total))
 		return
 	}
-	writeZipDownload(w, entries)
+	writeZipDownload(w, entries, nil)
 }
 
 func shareDownloadHandler(w http.ResponseWriter, r *http.Request, token string) {
@@ -77,7 +84,7 @@ func shareDownloadHandler(w http.ResponseWriter, r *http.Request, token string) 
 		serveShareError(w, err)
 		return
 	}
-	paths, err := readDownloadPaths(r)
+	paths, err := readDownloadPaths(w, r)
 	if err != nil {
 		writeShareError(w, http.StatusBadRequest, "Invalid request body")
 		return
@@ -102,7 +109,13 @@ func shareDownloadHandler(w http.ResponseWriter, r *http.Request, token string) 
 		writeShareJSON(w, http.StatusOK, zipPlan(entries, total))
 		return
 	}
-	if writeZipDownload(w, entries) {
+	if shared.OneUse {
+		if err := shareStore.BeginOneUse(token); err != nil {
+			serveShareError(w, err)
+			return
+		}
+	}
+	if writeZipDownload(w, entries, allow) {
 		if _, err := shareStore.Touch(token, "", true); err != nil {
 			log.Printf("share ZIP activity update failed: %v", err)
 		}
@@ -110,7 +123,7 @@ func shareDownloadHandler(w http.ResponseWriter, r *http.Request, token string) 
 }
 
 func downloadErrorStatus(err error) int {
-	if err.Error() == "this path is not included in the share" {
+	if errors.Is(err, errPathNotShared) {
 		return http.StatusForbidden
 	}
 	return http.StatusBadRequest
@@ -129,14 +142,21 @@ func validateDownloadPaths(paths []string, allow func(string) bool) error {
 			return fmt.Errorf("invalid path: %s", raw)
 		}
 		if allow != nil && !allow(rel) {
-			return errors.New("this path is not included in the share")
+			return errPathNotShared
 		}
 		abs, err := secureResolve(rel)
 		if err != nil {
 			return errors.New("a selected path is no longer available")
 		}
-		if _, err := os.Stat(abs); err != nil {
+		info, err := os.Lstat(abs)
+		if err != nil {
 			return errors.New("a selected path is no longer available")
+		}
+		if info.Mode()&os.ModeSymlink == 0 && !info.IsDir() && !info.Mode().IsRegular() {
+			return errNotRegular
+		}
+		if resolved, err := os.Stat(abs); err != nil || (!resolved.IsDir() && !resolved.Mode().IsRegular()) {
+			return errNotRegular
 		}
 	}
 	return nil
@@ -152,13 +172,13 @@ func zipPlan(entries []zipEntry, total int64) map[string]int64 {
 	return map[string]int64{"files": files, "bytes": total}
 }
 
-func readDownloadPaths(r *http.Request) ([]string, error) {
+func readDownloadPaths(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	contentType := r.Header.Get("Content-Type")
 	if strings.HasPrefix(contentType, "application/json") {
 		var body struct {
 			Paths []string `json:"paths"`
 		}
-		r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&body); err != nil {
@@ -172,24 +192,23 @@ func readDownloadPaths(r *http.Request) ([]string, error) {
 	return r.Form["path"], nil
 }
 
-func writeZipDownload(w http.ResponseWriter, entries []zipEntry) bool {
-	started, err := streamStoredZip(w, entries)
+func writeZipDownload(w http.ResponseWriter, entries []zipEntry, allow func(string) bool) bool {
+	started, err := streamStoredZip(w, entries, allow)
 	if err != nil && started {
 		panic(http.ErrAbortHandler)
 	}
 	if err != nil {
-		writeShareError(w, http.StatusConflict, "A selected file disappeared before it could be packed.")
+		message := "A selected file disappeared before it could be packed."
+		if errors.Is(err, errEntryChanged) {
+			message = "A selected file changed before it could be packed."
+		}
+		writeShareError(w, http.StatusConflict, message)
 		return false
 	}
 	return started
 }
 
-func streamStoredZip(w http.ResponseWriter, entries []zipEntry) (bool, error) {
-	rootHandle, err := os.OpenRoot(resolvedRoot)
-	if err != nil {
-		return false, err
-	}
-	defer rootHandle.Close()
+func streamStoredZip(w http.ResponseWriter, entries []zipEntry, allow func(string) bool) (bool, error) {
 	var writer *zip.Writer
 	started := false
 	begin := func() {
@@ -204,6 +223,9 @@ func streamStoredZip(w http.ResponseWriter, entries []zipEntry) (bool, error) {
 	}
 	for _, entry := range entries {
 		if entry.dir {
+			if _, err := recheckEntry(entry.rel, entry.resolved, allow); err != nil {
+				return started, err
+			}
 			begin()
 			header := &zip.FileHeader{Name: entry.name}
 			header.Method = zip.Store
@@ -213,17 +235,13 @@ func streamStoredZip(w http.ResponseWriter, entries []zipEntry) (bool, error) {
 			}
 			continue
 		}
-		file, err := rootHandle.Open(filepath.FromSlash(entry.rel))
-		if entry.rel == "" {
-			file, err = os.Open(entry.abs)
-		}
+		file, info, err := openCheckedFile(entry.rel, entry.resolved, allow)
 		if err != nil {
 			return started, err
 		}
-		info, err := file.Stat()
-		if err != nil {
+		if info.Size() != entry.size {
 			file.Close()
-			return started, err
+			return started, errEntryChanged
 		}
 		header, err := zip.FileInfoHeader(info)
 		if err != nil {
@@ -232,6 +250,7 @@ func streamStoredZip(w http.ResponseWriter, entries []zipEntry) (bool, error) {
 		}
 		header.Name = entry.name
 		header.Method = zip.Store
+		header.UncompressedSize64 = uint64(entry.size)
 		begin()
 		part, err := writer.CreateHeader(header)
 		if err != nil {
@@ -239,13 +258,24 @@ func streamStoredZip(w http.ResponseWriter, entries []zipEntry) (bool, error) {
 			return started, err
 		}
 		buffer := zipCopyBuffers.Get().(*[]byte)
-		_, copyErr := io.CopyBuffer(part, file, *buffer)
+		copied, copyErr := io.CopyBuffer(part, io.LimitReader(file, entry.size), *buffer)
 		zipCopyBuffers.Put(buffer)
-		if copyErr != nil {
+		if copyErr != nil || copied != entry.size {
 			file.Close()
-			return started, copyErr
+			if copyErr != nil {
+				return started, copyErr
+			}
+			return started, errEntryChanged
 		}
+		var extra [1]byte
+		n, readErr := file.Read(extra[:])
 		file.Close()
+		if n > 0 {
+			return started, errEntryChanged
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return started, readErr
+		}
 	}
 	if writer == nil {
 		return false, errors.New("nothing available to download")
@@ -323,7 +353,12 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 				return err
 			}
 			name := filepath.ToSlash(filepath.Join(prefix, suffix))
-			if allow != nil && !allow(name) {
+			linkRel, err := filepath.Rel(resolvedRoot, path)
+			if err != nil {
+				return err
+			}
+			linkRel = filepath.ToSlash(linkRel)
+			if allow != nil && (!allow(name) || !allow(filepath.ToSlash(child))) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -333,16 +368,19 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 			if err != nil {
 				return fmt.Errorf("a selected path is no longer available")
 			}
+			if !info.IsDir() && !info.Mode().IsRegular() {
+				return nil
+			}
 			if info.IsDir() {
 				if d.Type()&os.ModeSymlink != 0 {
-					if err := add(zipEntry{abs: real, rel: filepath.ToSlash(child), name: strings.TrimSuffix(name, "/") + "/", dir: true}); err != nil {
+					if err := add(zipEntry{abs: real, rel: linkRel, resolved: filepath.ToSlash(child), name: strings.TrimSuffix(name, "/") + "/", dir: true}); err != nil {
 						return err
 					}
 					return walk(real, name)
 				}
-				return add(zipEntry{abs: real, rel: filepath.ToSlash(child), name: name + "/", dir: true})
+				return add(zipEntry{abs: real, rel: linkRel, resolved: filepath.ToSlash(child), name: name + "/", dir: true})
 			}
-			return add(zipEntry{abs: real, rel: filepath.ToSlash(child), name: name, size: info.Size()})
+			return add(zipEntry{abs: real, rel: linkRel, resolved: filepath.ToSlash(child), name: name, size: info.Size()})
 		})
 	}
 	for _, raw := range paths {
@@ -355,7 +393,7 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 		}
 		seenPath[rel] = true
 		if allow != nil && !allow(rel) {
-			return nil, 0, errors.New("this path is not included in the share")
+			return nil, 0, errPathNotShared
 		}
 		abs, err := secureResolve(rel)
 		if err != nil {
@@ -365,13 +403,23 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 		if err != nil {
 			return nil, 0, errors.New("a selected path is no longer available")
 		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, 0, errNotRegular
+		}
+		resolvedRel, err := relInsideRoot(abs)
+		if err != nil {
+			return nil, 0, err
+		}
+		if allow != nil && resolvedRel != rel && !allow(resolvedRel) {
+			return nil, 0, errPathNotShared
+		}
 		if !info.IsDir() {
-			if err := add(zipEntry{abs: abs, rel: rel, name: rel, size: info.Size()}); err != nil {
+			if err := add(zipEntry{abs: abs, rel: rel, resolved: resolvedRel, name: rel, size: info.Size()}); err != nil {
 				return nil, 0, err
 			}
 			continue
 		}
-		if err := add(zipEntry{abs: abs, rel: rel, name: rel + "/", dir: true}); err != nil {
+		if err := add(zipEntry{abs: abs, rel: rel, resolved: resolvedRel, name: rel + "/", dir: true}); err != nil {
 			return nil, 0, err
 		}
 		if err := walk(abs, rel); err != nil {
@@ -382,6 +430,84 @@ func collectZipEntries(paths []string, allow func(string) bool) ([]zipEntry, int
 		return nil, 0, errors.New("nothing available to download")
 	}
 	return entries, total, nil
+}
+
+func recheckEntry(rel, resolved string, allow func(string) bool) (string, error) {
+	if rel == "" {
+		return "", nil
+	}
+	if isShareStatePath(rel) || isHiddenPath(rel) {
+		return "", errors.New("a selected path is no longer available")
+	}
+	abs := filepath.Join(resolvedRoot, filepath.FromSlash(rel))
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	child, err := relInsideRoot(real)
+	if err != nil {
+		return "", err
+	}
+	if resolved != "" && child != resolved {
+		return "", errEntryChanged
+	}
+	if isShareStatePath(child) || isHiddenPath(child) {
+		return "", errors.New("a selected path is no longer available")
+	}
+	if allow != nil && !allow(rel) && !allow(child) {
+		return "", errPathNotShared
+	}
+	return child, nil
+}
+
+func openCheckedFile(rel, resolved string, allow func(string) bool) (*os.File, os.FileInfo, error) {
+	child, err := recheckEntry(rel, resolved, allow)
+	if err != nil {
+		return nil, nil, err
+	}
+	if child == "" {
+		return nil, nil, errors.New("a selected path is no longer available")
+	}
+	abs := filepath.Join(resolvedRoot, filepath.FromSlash(child))
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, errNotRegular
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rootHandle.Close()
+	file, err := rootHandle.Open(filepath.FromSlash(child))
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		file.Close()
+		return nil, nil, errEntryChanged
+	}
+	fresh, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	freshRel, err := relInsideRoot(fresh)
+	if err != nil || (allow != nil && !allow(freshRel)) || isShareStatePath(freshRel) || isHiddenPath(freshRel) {
+		file.Close()
+		if err == nil {
+			err = errPathNotShared
+		}
+		return nil, nil, err
+	}
+	return file, opened, nil
 }
 
 func relInsideRoot(real string) (string, error) {

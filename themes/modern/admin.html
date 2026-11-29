@@ -85,7 +85,16 @@
               <option value="1440">24 hours from now</option>
             </select>
           </div>
-          <p class="link-settings-hint">Each guest page view or download restarts the idle timer. The link still expires at the maximum lifetime.</p>
+          <div class="link-field">
+            <span>Expiry</span>
+            <button type="button" class="btn ghost" data-preset="15">15 minutes</button>
+            <button type="button" class="btn ghost" data-preset="60">1 hour</button>
+            <button type="button" class="btn ghost" data-preset="today">Today</button>
+            <p id="expiry-preview" class="link-settings-hint"></p>
+          </div>
+          <label class="link-settings-hint"><input id="one-use" type="checkbox"> One download</label>
+          {{if .CurrentRel}}<button type="button" class="btn ghost" id="share-folder" data-path="{{.CurrentRel}}">Share this folder</button>{{end}}
+          <p class="link-settings-hint">Each guest page view or download restarts the idle timer. The link still expires at the maximum lifetime. A one-download link stops after the first completed download.</p>
         </aside>
       </div>
     </div>

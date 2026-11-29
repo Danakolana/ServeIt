@@ -13,6 +13,8 @@ go test ./...
 go vet ./...
 ```
 
+Do not tag a release until the Linux, Windows, and macOS test jobs in `.github/workflows/ci.yml` are green. Those jobs run the test suite, `go vet`, and the race detector. A symlink test may skip on Windows when creating symlinks is not permitted; other path checks still have to pass. Dependencies in `go.mod` are updated intentionally. CI builds with the latest Go 1.24 patch, which may be newer than the minimum version in `go.mod`.
+
 Review the commits since the previous tag and choose the next semantic version.
 
 ## Publish a tag

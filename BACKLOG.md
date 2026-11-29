@@ -262,7 +262,7 @@ The QR dialog is the moment a link is handed to someone in the room. It should c
 
 ## 22. Validate and address the cross-platform review
 
-**Status: triaged; implementation pending. Priority: high before the next release.**
+**Status: implemented for the code and CI gates that can be verified on Linux. Windows console layout, Finder ZIP extraction, and live 8.3 alias behavior still need the affected operating system. Priority: high before the next release.**
 
 This item records the findings in the external ServeIt review against the current source. Its code patches are suggestions, not approved implementations. Keep the existing Host, path-containment, state-file, and ZIP security invariants while making these changes. Items 8–14 already track some related work; use this item for the new platform-specific acceptance checks rather than treating completed work there as undone.
 
@@ -299,9 +299,11 @@ This item records the findings in the external ServeIt review against the curren
 - Treat inline previews, an IPv6-default listener, native TLS, ZIP-name normalization, and broad console redesign as product choices. The current code already supports an explicit IPv6 listener and a TLS proxy via `--public-url`.
 - CI selects the latest `1.24.x` patch through `GO_VERSION`, while `go.mod` declares the minimum required version. Check actual build versions and vulnerability results before raising the minimum or adding a scanner.
 
+Implementation: CI tests, vets, and race-tests on Linux, Windows, and macOS. Guest links prefer a validated non-loopback request host, then a ranked physical private address, and keep `--public-url` first. Windows password files rely on ACLs. Serving `/` or the home directory requires `--allow-sensitive-root`. Dot names and platform hidden attributes are excluded unless `--show-hidden` is set, and the state file stays reserved. IP-literal Hosts are rechecked against current interfaces, and `hostname.local` is accepted. HEAD does not extend idle expiry. Guest responses send `X-Robots-Tag: noindex`. The auth limiter is scoped per door and pruned. The server sets an idle timeout and a maximum header size. `j` and `k` follow the physical key as well as the typed character. Classic names use `dir="auto"`. A license and a dedicated security contact still wait for the maintainer; report issues through the GitHub repository until then. Finder extraction, Windows console QR layout, and live 8.3 alias checks still need those systems.
+
 ## 23. Close newly reproduced share and state boundaries
 
-**Status: review findings reproduced with temporary Go tests; implementation pending. Priority: critical before the next release.**
+**Status: implemented with regression tests. Priority: critical before the next release.**
 
 These cases were found in a second repo-wide review. The reproductions used a temporary Go overlay and left no test file in the repository. Each fix needs a permanent regression test. Preserve streaming and the existing selected-file and served-root boundaries.
 
@@ -314,7 +316,7 @@ These cases were found in a second repo-wide review. The reproductions used a te
 
 ## 24. Fix newly reproduced correctness and HTTP edge cases
 
-**Status: triaged; implementation pending. Priority: high after item 23.**
+**Status: implemented with regression tests. Priority: high after item 23.**
 
 - **Preserve exact filenames.** `cleanShareRel` trims whitespace from the entire requested path. With both `note` and `note ` present, requesting `note%20` returned the bytes of `note` in a reproduction. Treat spaces as filename data; reject traversal and invalid paths without silently changing a valid name. Cover leading/trailing spaces through browsing, shares, search, selection, and ZIP. This completes the valid-filename promise in item 7.
 - **Make served files reachable when names collide with routes.** A root file named `search` is shadowed by `/search`; `admin` is shadowed by `/admin` and gets an auth challenge. Test all reserved routes and nested folders. Give file links a separate, unambiguous download path or another route design that preserves existing bookmarks and auth.
@@ -335,7 +337,7 @@ The startup panel now explains the Files → Admin → expiring guest link workf
 
 ## 26. Small features that fit selective LAN sharing
 
-**Status: ideas for later implementation. Priority: low after correctness and platform work.**
+**Status: implemented. Download all, expiry presets, share-this-folder, and an optional one-download link are in the admin and guest pages. Priority: low after correctness and platform work.**
 
 - Add a prominent **Download all** action to a guest link that contains several files or folders. Reuse the existing selected-path ZIP endpoint and limits, so a phone visitor does not have to tick every row.
 - Add three clear expiry presets in the admin create-link form, such as “15 minutes,” “1 hour,” and “Today,” while retaining the current idle and hard-limit controls for precise choices. Show the actual expiry before creation.

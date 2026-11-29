@@ -1,7 +1,7 @@
 (()=>{const S=ServeIt,$=S.$;let list=[],t0=performance.now(),cur='';
 const left=s=>Math.max(0,Math.floor(s.RemainingSeconds-(performance.now()-t0)/1000));
-const statusCopy=s=>s.Status==='active'?'Ready to use':s.Status==='expired'?'The time limit has ended':'Access was withdrawn';
-const statusLabel=s=>s.Status==='active'?'Active':s.Status==='expired'?'Expired':'Revoked';
+const statusCopy=s=>s.Status==='active'?'Ready to use':s.Status==='expired'?'The time limit has ended':s.Status==='used'?'The one download was used':'Access was withdrawn';
+const statusLabel=s=>s.Status==='active'?'Active':s.Status==='expired'?'Expired':s.Status==='used'?'Used':'Revoked';
 const markdown=s=>`[${String(s.Title||'Shared files').replace(/[\[\]]/g,'')}](${s.URL})`;
 const row=(s,i)=>`<article class="share share-${S.esc(s.Status)}"><div class="share-top"><div class="meta"><span class="status-mark" aria-hidden="true"></span><b class="badge ${S.esc(s.Status)}" data-i="${i}">${s.Status==='active'?S.dur(left(s))+' left':statusLabel(s)}</b><span class="status-copy">${statusCopy(s)}</span><span class="metric">${s.PageViews} views</span><span class="metric">${s.Downloads} downloads</span></div><div class="acts"><button class="btn sm ghost" data-a="copy" data-i="${i}">Copy</button><button class="btn sm ghost" data-a="md" data-i="${i}">Copy as Markdown</button><button class="btn sm ghost" data-a="qr" data-i="${i}">QR code</button>${s.Status==='active'?`<button class="btn sm ghost bad" data-a="rev" data-i="${i}">Revoke</button>`:''}</div></div>${s.Title?`<p class="share-name" dir="auto">${S.esc(s.Title)}</p>`:''}<div class="share-url"><span>Guest link</span><a class="url" href="${S.esc(s.URL)}" target="_blank" rel="noreferrer">${S.esc(s.URL)}</a></div><p class="items" dir="auto"><span>Shared items</span>${s.Items.map(f=>S.esc(f.Path)).join(', ')}</p></article>`;
 async function load(){
@@ -41,7 +41,18 @@ setInterval(()=>S.$$('.badge.active').forEach(b=>{const n=left(list[b.dataset.i]
 setInterval(load,15000);load();
 const t=$('#t');
 if(t)S.pick(t,{key:'serveit-share-selection',go:async(paths,toast,clear)=>{
- try{const r=await fetch('/api/admin/shares',{method:'POST',headers:{...S.J,'X-ServeIt-Request':'admin'},body:JSON.stringify({items:paths,idleTimeoutMinutes:+$('#idle').value,maxLifetimeMinutes:+$('#max').value,title:$('#title').value,note:$('#note').value})});
+ try{const r=await fetch('/api/admin/shares',{method:'POST',headers:{...S.J,'X-ServeIt-Request':'admin'},body:JSON.stringify({items:paths,idleTimeoutMinutes:+$('#idle').value,maxLifetimeMinutes:+$('#max').value,title:$('#title').value,note:$('#note').value,oneUse:$('#one-use')&&$('#one-use').checked})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||'Could not create the link');
   clear();toast('Link created');qr(j);load()}catch(e){toast(e.message,1)}}});
+function setMinutes(id,minutes){const el=$('#'+id);if(!el)return;if(el.tagName==='SELECT'&&![...el.options].some(o=>+o.value===minutes))el.add(new Option(minutes+' minutes',String(minutes)));el.value=String(minutes)}
+function previewExpiry(){const idle=+$('#idle').value,max=+$('#max').value,at=new Date(Date.now()+Math.min(idle,max)*60000);const el=$('#expiry-preview');if(el)el.textContent='Expires '+at.toLocaleString()+' unless activity extends the idle timer.'}
+S.$$('[data-preset]').forEach(button=>button.onclick=()=>{let minutes=button.dataset.preset==='today'?Math.max(1,Math.ceil((new Date().setHours(24,0,0,0)-Date.now())/60000)): +button.dataset.preset;if(minutes>1440)minutes=1440;setMinutes('idle',minutes);setMinutes('max',minutes);previewExpiry()});
+if($('#idle')){$('#idle').addEventListener('change',previewExpiry);$('#max').addEventListener('change',previewExpiry);previewExpiry()}
+const folder=$('#share-folder');
+if(folder)folder.onclick=()=>{
+ document.dispatchEvent(new CustomEvent('serveit-share-folder',{detail:folder.dataset.path}));
+ if(!t&&$('#dock')){$('#dock').classList.add('on');$('#sum').textContent='1 selected · '+folder.dataset.path;$('#go').onclick=async()=>{
+  try{const r=await fetch('/api/admin/shares',{method:'POST',headers:{...S.J,'X-ServeIt-Request':'admin'},body:JSON.stringify({items:[folder.dataset.path],idleTimeoutMinutes:+$('#idle').value,maxLifetimeMinutes:+$('#max').value,title:$('#title').value,note:$('#note').value,oneUse:$('#one-use')&&$('#one-use').checked})});
+   const j=await r.json();if(!r.ok)throw new Error(j.error||'Could not create the link');S.toast('Link created');qr(j);load()}catch(e){S.toast(e.message,1)}}}
+ S.toast('Sharing '+folder.dataset.path);$('#idle').focus()};
 })();

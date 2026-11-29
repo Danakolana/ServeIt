@@ -40,7 +40,7 @@ tr:last-child td{border-bottom:0}tbody tr:hover{background:#f8f7ff}.name a{color
 <nav>
   {{range $i,$c := .Parents}}
     {{if $i}}<span>/</span>{{end}}
-    <a href="/s/{{$.Token}}/{{if $c.Path}}?path={{urlquery $c.Path}}{{end}}">{{$c.Name}}</a>
+    <a dir="auto" href="/s/{{$.Token}}/{{if $c.Path}}?path={{urlquery $c.Path}}{{end}}">{{$c.Name}}</a>
   {{end}}
 </nav>
 <main class="wrap">
@@ -56,6 +56,7 @@ tr:last-child td{border-bottom:0}tbody tr:hover{background:#f8f7ff}.name a{color
       <span id="pick-summary">0 selected</span>
       <span class="hint">A selected folder includes its contents.</span>
       <button type="button" id="download-zip" disabled>Download</button>
+      {{if gt (len .Entries) 1}}<button type="button" id="download-all">Download all</button>{{end}}
       <span id="download-status" class="status"></span>
     </div>
     <table class="listing">
@@ -65,7 +66,7 @@ tr:last-child td{border-bottom:0}tbody tr:hover{background:#f8f7ff}.name a{color
       <tr data-name="{{.Name}}" data-dir="{{if .IsDir}}1{{else}}0{{end}}" data-size="{{if .IsDir}}0{{else}}{{.Size}}{{end}}" data-mtime="{{.ModTime.Unix}}">
         <td class="pick-col"><input class="pick" type="checkbox" value="{{.RelPath}}" aria-label="Select {{.Name}}"></td>
         <td>{{if .IsDir}}📁{{else}}📄{{end}}</td>
-        <td class="name"><a href="/s/{{$.Token}}/?path={{urlquery .RelPath}}"{{if not .IsDir}} download data-download="true"{{end}}>{{.Name}}</a></td>
+        <td class="name"><a dir="auto" href="/s/{{$.Token}}/?path={{urlquery .RelPath}}"{{if not .IsDir}} download data-download="true"{{end}}>{{.Name}}</a></td>
         <td class="size">{{if .IsDir}}—{{else}}{{humanSize .Size}}{{end}}</td>
         <td class="date">{{formatTime .ModTime}}</td>
       </tr>
@@ -93,12 +94,6 @@ function updateTimer(){
 }
 updateTimer();
 setInterval(function(){ seconds = Math.max(0, seconds - 1); hardSeconds = Math.max(0, hardSeconds - 1); updateTimer(); },1000);
-document.querySelectorAll('[data-download="true"]').forEach(function(link){
-  link.addEventListener('click',function(){
-    seconds = Math.min(idleMinutes * 60, hardSeconds);
-    updateTimer();
-  });
-});
 bindListing(document.querySelector('.listing'));
 function humanSize(n){
   if(n < 1024) return n + ' B';
@@ -186,14 +181,17 @@ function bindListing(table){
     updatePick();
   });
   bindRowKeys(table);
+  function refreshed(){ seconds = Math.min(idleMinutes * 60, hardSeconds); updateTimer(); }
   button.addEventListener('click', function(){
-    seconds = Math.min(idleMinutes * 60, hardSeconds);
-    updateTimer();
     var paths = selected().map(function(item){ return item.value; });
-    startZipDownload(button, status, endpoint, paths, updatePick, plannedSummary && JSON.stringify(paths) === plannedKey);
+    startZipDownload(button, status, endpoint, paths, updatePick, plannedSummary && JSON.stringify(paths) === plannedKey, refreshed);
+  });
+  var downloadAll = document.getElementById('download-all');
+  if(downloadAll) downloadAll.addEventListener('click', function(){
+    startZipDownload(downloadAll, status, endpoint, picks.map(function(item){ return item.value; }), updatePick, false, refreshed);
   });
 }
-function startZipDownload(button, status, url, paths, done, planReady){
+function startZipDownload(button, status, url, paths, done, planReady, onSuccess){
   if(!paths.length) return;
   button.disabled = true;
   status.className = 'status';
@@ -212,7 +210,7 @@ function startZipDownload(button, status, url, paths, done, planReady){
           if(!resp.ok) return resp.json().then(function(body){ throw new Error(body.error || 'Download failed'); });
           status.textContent = 'Downloading…';
           return handle.createWritable().then(function(writable){
-            return resp.body.pipeTo(writable).then(function(){ status.textContent = 'Download complete.'; }, function(){ throw new Error('Download failed. A selected file could not be read.'); });
+            return resp.body.pipeTo(writable).then(function(){ status.textContent = 'Download complete.'; if(onSuccess) onSuccess(); }, function(){ throw new Error('Download failed. A selected file could not be read.'); });
           });
         });
     }
@@ -232,11 +230,12 @@ function startZipDownload(button, status, url, paths, done, planReady){
         });
         document.body.appendChild(form);
         form.submit();
+        if(onSuccess) onSuccess();
       });
   }).catch(function(error){
     status.className = 'status error';
     status.textContent = error.message || 'Download failed';
-  }).then(function(){ done(); });
+  }).then(function(){ done(); if(button.id === 'download-all') button.disabled = false; });
 }
 </script>
 </body>

@@ -22,15 +22,15 @@ async function zip(url,paths,st){
  const post=q=>fetch(url+q,{method:'POST',headers:J,body:JSON.stringify({paths})});
  try{
   let h;
-  if(window.showSaveFilePicker){try{h=await showSaveFilePicker({suggestedName:'ServeIt.zip'})}catch(e){if(e.name==='AbortError')return st('')}}
+  if(window.showSaveFilePicker){try{h=await showSaveFilePicker({suggestedName:'ServeIt.zip'})}catch(e){if(e.name==='AbortError'){st('');return false}}}
   if(h){const r=await post('');if(!r.ok)throw new Error((await r.json()).error||'Download failed');
    st('Downloading…');const w=await h.createWritable();
-   await r.body.pipeTo(w).catch(()=>{throw new Error('Download failed. A selected file could not be read.')});return st('Saved')}
+   await r.body.pipeTo(w).catch(()=>{throw new Error('Download failed. A selected file could not be read.')});st('Saved');return true}
   const r=await post('?check=1'),b=await r.json();if(!r.ok)throw new Error(b.error||'Download failed');
   const f=document.createElement('form');f.method='POST';f.action=url;
   paths.forEach(p=>{const i=document.createElement('input');i.type='hidden';i.name='path';i.value=p;f.append(i)});
-  document.body.append(f);f.submit();setTimeout(()=>f.remove(),1500);st('Download started')
- }catch(e){st(e.message||'Download failed',1)}
+  document.body.append(f);f.submit();setTimeout(()=>f.remove(),1500);st('Download started');return true
+ }catch(e){st(e.message||'Download failed',1);return false}
 }
 function pick(t,o){
  const body=t.tBodies[0],all=$('#all',t),dock=$('#dock'),sum=$('#sum'),go=$('#go');
@@ -77,12 +77,13 @@ function pick(t,o){
  }
  document.addEventListener('keydown',e=>{
   if(e.metaKey||e.ctrlKey||e.altKey)return;
-  if(e.key!=='j'&&e.key!=='k'&&e.key!==' '&&e.key!=='Enter')return;
+  const down=e.code==='KeyJ'||e.key==='j',up=e.code==='KeyK'||e.key==='k',space=e.code==='Space'||e.key===' ',enter=e.code==='Enter'||e.key==='Enter';
+  if(!down&&!up&&!space&&!enter)return;
   const active=document.activeElement,tag=active&&active.tagName?active.tagName.toLowerCase():'';
   if(tag==='input'||tag==='textarea'||tag==='select'||tag==='button'||(active&&active.isContentEditable))return;
-  if(e.key==='j'||e.key==='k'){e.preventDefault();move(e.key==='j'?1:-1);return}
+  if(down||up){e.preventDefault();move(down?1:-1);return}
   if(!cursor)return;
-  if(e.key===' '){
+  if(space){
    const box=cursor.querySelector('.pick');
    if(!box)return;
    e.preventDefault();
@@ -95,6 +96,7 @@ function pick(t,o){
   e.preventDefault();
   link.click();
  });
+ document.addEventListener('serveit-share-folder',e=>{if(e.detail){sel.add(e.detail);upd()}});
  sort();upd();
 }
 window.ServeIt={$,$$,esc,size,dur,rel,ic,J,toast,copy,zip,pick};
