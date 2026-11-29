@@ -50,6 +50,8 @@ That is enough: running `./ServeIt` or `.\ServeIt.exe` with no arguments immedia
 
 ServeIt prints the address, QR code, authentication state, and admin credentials when it starts. Open the address from another device on the same Wi-Fi or Ethernet network.
 
+The startup panel also shows a short guide to creating a guest link, a few common flags, and a pointer to `--help` for the full CLI reference.
+
 > [!CAUTION]
 > The main browser has no password by default. Hidden files are excluded unless `--show-hidden` is set. Point `--dir` at a dedicated sharing folder instead of your home directory or a source repository. See [Security model](#security-model).
 

@@ -298,3 +298,46 @@ This item records the findings in the external ServeIt review against the curren
 - Measure search traversal and state-file identity checks on large trees before introducing indexes or caches; those changes can make access control stale. Keep `Server` extraction and template deduplication under item 14, and avoid a large refactor as a prerequisite for the platform fixes.
 - Treat inline previews, an IPv6-default listener, native TLS, ZIP-name normalization, and broad console redesign as product choices. The current code already supports an explicit IPv6 listener and a TLS proxy via `--public-url`.
 - CI selects the latest `1.24.x` patch through `GO_VERSION`, while `go.mod` declares the minimum required version. Check actual build versions and vulnerability results before raising the minimum or adding a scanner.
+
+## 23. Close newly reproduced share and state boundaries
+
+**Status: review findings reproduced with temporary Go tests; implementation pending. Priority: critical before the next release.**
+
+These cases were found in a second repo-wide review. The reproductions used a temporary Go overlay and left no test file in the repository. Each fix needs a permanent regression test. Preserve streaming and the existing selected-file and served-root boundaries.
+
+- **Recheck ZIP entries when opened.** `collectZipEntries` validates a guest's selected path, but `streamStoredZip` later opens `entry.rel` again. In a reproduction, replacing `shared/a.txt` with a symlink to an unselected `private.txt` between those steps put the private bytes in the guest ZIP. A local process must be able to change the served tree for this to happen. Revalidate the opened file's identity and resolved location against the live share selection, or retain safe handles through the transfer. Test replacements with symlinks and renames after planning and during streaming. Apply the same check to individual guest downloads.
+- **Enforce ZIP limits during transfer.** The 10 GiB cap is checked against sizes at planning time. A file that grows after planning is streamed without a byte limit; a one-byte planned file was reproduced as a 21-byte archive entry. Bound the bytes actually copied, fail a changed entry clearly, and test growth and replacement without buffering whole files.
+- **Protect state sidecars.** `isShareStatePath` hides the active JSON file by identity, but not its `.tmp` sibling when `--state-file` points inside the served root. A reproduction downloaded that sibling directly. Reserve the active state file, temporary file, and quarantine/backup names in browsing, search, shares, and ZIPs, including aliases. Prefer an out-of-root state location and test the explicit in-root override.
+- **Load state transactionally.** A valid JSON array containing `null` currently panics in `loadShareStore`/`prune`. A JSON type error can leave partially decoded shares in memory even after the file is quarantined. Decode into a temporary value, validate record shape and bounds, then install it only on full success. Quarantine malformed data and start with an empty store without a panic; test both cases.
+- **Prevent concurrent writers from undoing revocation.** Two processes using the same state path can hold separate snapshots. A reproduction revoked a link in one store, then `Flush` in the other restored the active record on disk. Use an exclusive state lock or a conflict-aware persistence protocol, with clear startup behavior when the state is already owned. Test two processes and restart after revocation. Avoid rewriting a clean snapshot during shutdown.
+- **Reject special files.** On Unix, a FIFO passes share selection and ZIP planning as if it were a regular file; opening it can block a request. Accept regular files and directories only in listings, direct downloads, share selection, and archive traversal. Test FIFOs and other special file modes without blocking the suite.
+
+## 24. Fix newly reproduced correctness and HTTP edge cases
+
+**Status: triaged; implementation pending. Priority: high after item 23.**
+
+- **Preserve exact filenames.** `cleanShareRel` trims whitespace from the entire requested path. With both `note` and `note ` present, requesting `note%20` returned the bytes of `note` in a reproduction. Treat spaces as filename data; reject traversal and invalid paths without silently changing a valid name. Cover leading/trailing spaces through browsing, shares, search, selection, and ZIP. This completes the valid-filename promise in item 7.
+- **Make served files reachable when names collide with routes.** A root file named `search` is shadowed by `/search`; `admin` is shadowed by `/admin` and gets an auth challenge. Test all reserved routes and nested folders. Give file links a separate, unambiguous download path or another route design that preserves existing bookmarks and auth.
+- **Close a theme redirect ambiguity.** `safeThemeReturn` accepts a path beginning `/\`; the `/theme` response emits it as a `Location`, while browser URL parsing treats it as an external authority. Reject backslashes and other nonlocal redirect forms, then test the browser interpretation as well as the raw header.
+- **Keep authentication throttles independent.** A successful browser login deletes the same IP's limiter entry used by admin auth. Repeated wrong admin passwords followed by a correct browser login never reach the admin block in a reproduction. Separate the two authentication scopes and test mixed attempts, including the existing shared-proxy behavior in item 22.
+- **Make expiry visible without a mutation.** The admin share list ETag changes on store writes, but a link also becomes expired just by time passing. A request with the prior ETag returned `304` after expiry in a reproduction. Ensure time-based status is refreshed; preserve lightweight polling and test expiry with no intervening activity.
+- **Report shutdown persistence failure.** `serveWithSignalChannel` logs a failed final `shareStore.Flush` but returns success. Propagate that failure as a nonzero process exit, and test it with an unwritable state destination. This finishes the error-reporting requirement in item 15.
+- **Handle empty configured passwords explicitly.** A file containing only a newline is accepted as an empty browser password, leaving it unprotected despite the explicit `--password-file` choice. Reject an empty secret from an explicitly supplied file; define the same behavior for explicit environment credentials and test both doors.
+- **Search a symlinked served root.** Serving files works when `--dir` itself is a symlink, but recursive search walks the unresolved alias and rejects matches against `resolvedRoot`. Walk the canonical root while emitting stable relative links; test listing, search, and download from the same symlinked root.
+- **Tie guest countdowns to successful activity.** In Modern/Harbor, the guest page resets its displayed idle timer after `S.zip` returns even when the save picker was canceled or the request failed; Classic does the same before starting a ZIP. Update the local countdown only after a successful server response, and refresh from the server when needed. Keep browser and server expiry messages consistent.
+- **Repair the screenshot tooling.** `scripts/capture-docs.sh` posts to the admin create-share endpoint without its required `X-ServeIt-Request` header, so the script cannot generate the share screenshot. Add the header and a small self-check before publishing updated screenshots. Keep demo tooling out of release-critical CI.
+
+## 25. Show a short CLI guide when ServeIt starts
+
+**Status: implemented in the startup panel; visual platform checks remain. Priority: medium.**
+
+The startup panel now explains the Files → Admin → expiring guest link workflow, shows `--dir`, `--port`, and `--listen`, and points to `--help`. It stays within the existing panel so URLs and QR codes remain grouped. The README explains the guide. Confirm layout at narrow widths on Windows and macOS, then refresh the startup screenshot; the Linux rendering is covered by a focused test.
+
+## 26. Small features that fit selective LAN sharing
+
+**Status: ideas for later implementation. Priority: low after correctness and platform work.**
+
+- Add a prominent **Download all** action to a guest link that contains several files or folders. Reuse the existing selected-path ZIP endpoint and limits, so a phone visitor does not have to tick every row.
+- Add three clear expiry presets in the admin create-link form, such as “15 minutes,” “1 hour,” and “Today,” while retaining the current idle and hard-limit controls for precise choices. Show the actual expiry before creation.
+- Offer a **Share this folder** shortcut from the admin folder view that preselects the current folder and opens the existing expiry controls. Keep the exact selected path visible before the link is created.
+- Explore an optional **one-use link** for handing a file to one recipient. Define “use” as a completed initial download and handle concurrent requests atomically; do not count HEAD or failed requests. Ship only if that simple model remains clear to users.

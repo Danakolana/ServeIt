@@ -1228,6 +1228,10 @@ func renderStartup(port string, width int) string {
 		{"Port", port},
 		{"File browser", browser},
 		{"Hidden files", map[bool]string{true: "included (--show-hidden)", false: "excluded by default"}[showHidden]},
+		{"Quick help", "Open Files; use Admin to create an expiring guest link"},
+		{"CLI", "--dir PATH  --port N"},
+		{"", "--listen IP"},
+		{"More", "Run with --help"},
 		{"Stop", "Ctrl+C"},
 	}
 	if password == "" {

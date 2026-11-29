@@ -299,6 +299,27 @@ func TestStartupAdminCredentialsCallout(t *testing.T) {
 	}
 }
 
+func TestStartupShowsQuickHelp(t *testing.T) {
+	previousRoot, previousAddress, previousPassword := root, serverAddress, password
+	previousAdmin, previousGenerated := adminPassword, adminPasswordGenerated
+	t.Cleanup(func() {
+		root, serverAddress, password = previousRoot, previousAddress, previousPassword
+		adminPassword, adminPasswordGenerated = previousAdmin, previousGenerated
+	})
+	root, serverAddress, password = "/share", "127.0.0.1", ""
+	adminPassword, adminPasswordGenerated = "test-admin-secret", false
+
+	out := renderStartup("8080", 44)
+	for _, want := range []string{"Quick help", "Open Files", "Admin", "expiring", "--dir PATH  --port N", "--listen IP", "--help"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("startup guide missing %q", want)
+		}
+	}
+	if got := strings.Count(out, "test-admin-secret"); got != 1 {
+		t.Fatalf("admin password appears %d times, want once", got)
+	}
+}
+
 func TestStartupPairedQRCodesSameSize(t *testing.T) {
 	files := authorizedURL("http://192.168.0.8:8080", "")
 	admin := authorizedURL("http://192.168.0.8:8080/admin", "longer-admin-password-for-version-bump")
