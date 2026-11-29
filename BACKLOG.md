@@ -259,3 +259,42 @@ The QR dialog is the moment a link is handed to someone in the room. It should c
 - When the view count is at least one, change that line to “Opened” and include the count. Keep the count current while the dialog stays open.
 - Check only while the dialog is open, then stop. Reuse the existing share list. Do not add a log, an IP address, or a name.
 - A link that was already opened shows “Opened” immediately. Closing the dialog removes the extra check.
+
+## 22. Validate and address the cross-platform review
+
+**Status: triaged; implementation pending. Priority: high before the next release.**
+
+This item records the findings in the external ServeIt review against the current source. Its code patches are suggestions, not approved implementations. Keep the existing Host, path-containment, state-file, and ZIP security invariants while making these changes. Items 8–14 already track some related work; use this item for the new platform-specific acceptance checks rather than treating completed work there as undone.
+
+### First: make platform failures observable (review P5)
+
+- Run the test and vet suites in CI on Linux, Windows, and macOS, while retaining SHA-pinned actions and the existing cross-builds. Add a small build/start/HTTP smoke test on each OS with a temporary served directory and a free port. Test a visible file, admin auth, guest-link creation, and hidden-path rejection. Do not assume a fixed port or pipe `curl` into a command that can fail on a broken pipe.
+- Keep race testing where supported. If a Windows test cannot create a symlink because of privileges, skip only that symlink-dependent case with an explicit reason; still test the other path boundaries. Require a green platform matrix before tagging a release and add that gate to `RELEASING.md`.
+
+### Then: fix confirmed correctness and exposure issues (P1, P2, P3, P6, P11)
+
+- **Guest URLs:** When an admin request arrives through a validated, reachable non-loopback Host, prefer that origin for its guest links; preserve `--public-url` precedence and the request's actual HTTP/TLS scheme. Add tests for `10.x`, `172.16–31.x`, IPv6, localhost fallback, and explicit public URLs. For startup QR discovery, distinguish physical and virtual interfaces instead of excluding every non-`192.168` IPv4 address. Rank a usable primary route and physical private interfaces before virtual ones; never silently advertise loopback as a guest-reachable address. Update the conflicting range claims in README and completed item 2 when the new behavior is implemented.
+- **Windows password files:** POSIX permission bits reported by Go do not represent Windows ACLs, so the current `Mode().Perm()` check rejects ordinary Windows files. Keep the restrictive check on Unix; define and test Windows behavior separately and document that file ACLs control access there. Cover both password-file flags.
+- **Accidental root exposure:** In unauthenticated mode, refuse a filesystem/drive root or the user's home directory unless the user explicitly opts in; check filesystem identity, not just spelling. Respect macOS/Windows hidden attributes as well as dot-prefixed names in listings, search, direct access, shares, and ZIPs, including hidden ancestors and symlink targets. Test `--show-hidden` and ensure it never exposes the reserved share-state file. Document the behavior and the dedicated-share-folder recommendation.
+- **Host changes:** Refresh or safely validate IP-literal Hosts after interface changes, and cover the local hostname and `.local` spelling where applicable. Keep arbitrary DNS names rejected unless explicitly allowed. Test a network change without restart and preserve DNS-rebinding and admin-Origin checks. Do not adopt a blanket Host-header relaxation without these tests.
+- **Idle timer:** A HEAD request to a guest page currently calls `Touch`, inflating page views and extending idle expiry. Skip activity updates for HEAD, test HEAD versus GET, and add `X-Robots-Tag: noindex` to guest responses. GET-based previews cannot be reliably distinguished from visits.
+
+### Verify on the affected OS before choosing a fix (P4, P7, P8, P9)
+
+- **Windows paths:** Test 8.3 aliases, alternate data streams, reserved device names, and trailing dot/space requests against direct files, shares, search, and ZIP selection. Reject unsafe Windows path segments before filesystem access and check the actual target's hidden status. The review's resolved-path patch alone does not establish 8.3 alias safety. Test that reserved-device requests fail promptly.
+- **Windows state writes:** Exercise repeated create/revoke/activity flushes while another process scans or holds the state file. If transient sharing violations are reproduced, retry only those errors with a bounded delay and retain durable mutation and atomic replacement guarantees. Do not retry permission or disk failures indiscriminately.
+- **macOS ZIP:** Open a streamed multi-file ZIP with Finder Archive Utility and verify it with `unzip -t` and `ditto`. Keep stored, streaming ZIPs if compatible. Only if an incompatibility is reproduced should the archive format change, with throughput, memory, README, and ZIP tests updated together. Test extraction of Persian filenames on Windows and macOS and document or handle name collisions and Windows-invalid names if observed.
+- **Windows console:** Confirm terminal width and QR layout in Windows Terminal and legacy consoles. Replace the hard-coded width if it causes poor layout; test Unicode QR scanability before adding an ASCII mode. Document how to run from PowerShell if double-click startup errors disappear too quickly. The review's claim that QR columns always stack is an estimate, not a measured result.
+
+### Small confirmed fixes and documentation, after the platform gate
+
+- Bound/prune the per-IP authentication limiter without scanning the full map on every attempt; test memory growth and shared-proxy lockout behavior. Add an explicit HTTP idle timeout and sensible maximum header size. Pass the response writer to `http.MaxBytesReader`; use a typed sentinel instead of comparing download-error text; return `[]` rather than `null` for empty nonblank search results.
+- Make `j`/`k` shortcuts work with non-Latin keyboard layouts in both `static/app.js` and `static/keys.js`, without breaking input focus or other shortcuts. Add `dir="auto"` to file names and breadcrumbs in the Classic templates, matching Modern and Harbor.
+- Explain that startup QR payloads can contain Basic Auth credentials and that plain HTTP is used unless a TLS reverse proxy and `--public-url` are configured. Decide separately whether credential-free QR login or built-in TLS is needed. Note that bearer share tokens and state are sensitive on disk, especially where POSIX mode bits do not apply.
+- Add a security contact/reporting route and dependency-update policy after the maintainer chooses them. Add a LICENSE only after the owner chooses its terms. Consider a `--version` flag and extra release targets as release usability work, not fixes for this review.
+
+### Evidence-gated or optional follow-ups
+
+- Measure search traversal and state-file identity checks on large trees before introducing indexes or caches; those changes can make access control stale. Keep `Server` extraction and template deduplication under item 14, and avoid a large refactor as a prerequisite for the platform fixes.
+- Treat inline previews, an IPv6-default listener, native TLS, ZIP-name normalization, and broad console redesign as product choices. The current code already supports an explicit IPv6 listener and a TLS proxy via `--public-url`.
+- CI selects the latest `1.24.x` patch through `GO_VERSION`, while `go.mod` declares the minimum required version. Check actual build versions and vulnerability results before raising the minimum or adding a scanner.
