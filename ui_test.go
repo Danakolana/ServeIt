@@ -185,6 +185,18 @@ func TestShareStorePrunesRetainedHistory(t *testing.T) {
 	}
 }
 
+func TestShareStoreBootstrapsParent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "shares.json")
+	store, err := loadShareStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
+		t.Fatalf("state parent was not created: %v", err)
+	}
+}
+
 func TestShareListUsesConditionalPolling(t *testing.T) {
 	previousStore, previousBase := shareStore, publicBaseURL
 	shareStore = &ShareStore{shares: []*Share{{ID: "id", Token: "token", ExpiresAt: time.Now().Add(time.Hour), HardExpiresAt: time.Now().Add(2 * time.Hour)}}}
